@@ -1,0 +1,116 @@
+import { contextBridge, ipcRenderer } from 'electron'
+import type { LauncherApi } from '../src/shared/api'
+import type { DownloadProgress, LauncherConfig, LogLine } from '../src/shared/types'
+
+const api: LauncherApi = {
+  config: {
+    get: () => ipcRenderer.invoke('config:get'),
+    set: (patch: Partial<LauncherConfig>) => ipcRenderer.invoke('config:set', patch),
+  },
+  system: {
+    info: () => ipcRenderer.invoke('system:info'),
+    openExternal: (url: string) => ipcRenderer.invoke('system:openExternal', url),
+    optimizeMemory: () => ipcRenderer.invoke('system:optimizeMemory'),
+  },
+  appearance: {
+    pickBackground: () => ipcRenderer.invoke('appearance:pickBackground'),
+    getBackground: () => ipcRenderer.invoke('appearance:getBackground'),
+  },
+  accounts: {
+    list: () => ipcRenderer.invoke('accounts:list'),
+    setCurrent: (id: string) => ipcRenderer.invoke('accounts:setCurrent', id),
+    remove: (id: string) => ipcRenderer.invoke('accounts:remove', id),
+  },
+  auth: {
+    offline: (name: string) => ipcRenderer.invoke('auth:offline', name),
+    msWebLogin: (clientId: string) => ipcRenderer.invoke('auth:ms:webLogin', clientId),
+    msDeviceCode: (clientId: string) => ipcRenderer.invoke('auth:ms:deviceCode', clientId),
+    msPoll: (clientId: string, deviceCode: string, interval: number, expiresIn: number) =>
+      ipcRenderer.invoke('auth:ms:poll', clientId, deviceCode, interval, expiresIn),
+    authlibLogin: (server: string, username: string, password: string) =>
+      ipcRenderer.invoke('auth:authlib:login', server, username, password),
+  },
+  versions: {
+    list: (gameDir) => ipcRenderer.invoke('versions:list', gameDir),
+    remove: (gameDir, id) => ipcRenderer.invoke('versions:remove', gameDir, id),
+    manifest: (source) => ipcRenderer.invoke('versions:manifest', source),
+    install: (id, gameDir, source) => ipcRenderer.invoke('versions:install', id, gameDir, source),
+    installFabric: (mc, loader, gameDir, source) =>
+      ipcRenderer.invoke('versions:installFabric', mc, loader, gameDir, source),
+    fabricLoaders: (mc) => ipcRenderer.invoke('versions:fabricLoaders', mc),
+    forgeVersions: (mc) => ipcRenderer.invoke('versions:forgeVersions', mc),
+    neoforgeVersions: (mc) => ipcRenderer.invoke('versions:neoforgeVersions', mc),
+    installForge: (mc, version, gameDir, source) =>
+      ipcRenderer.invoke('versions:installForge', mc, version, gameDir, source),
+    installNeoForge: (mc, version, gameDir, source) =>
+      ipcRenderer.invoke('versions:installNeoForge', mc, version, gameDir, source),
+  },
+  java: {
+    detect: (custom, deep) => ipcRenderer.invoke('java:detect', custom, deep),
+    probe: (p) => ipcRenderer.invoke('java:probe', p),
+  },
+  resources: {
+    search: (args) => ipcRenderer.invoke('resources:search', args),
+    versions: (projectId, gameVersion, loader, source) =>
+      ipcRenderer.invoke('resources:versions', projectId, gameVersion, loader, source),
+    install: (args) => ipcRenderer.invoke('resources:install', args),
+    verifyKey: (key) => ipcRenderer.invoke('resources:verifyCfKey', key),
+  },
+  modpack: {
+    import: (gameDir, fallbackVersionId) =>
+      ipcRenderer.invoke('modpack:import', gameDir, fallbackVersionId),
+  },
+  skin: {
+    get: (accountId: string, force?: boolean) => ipcRenderer.invoke('skin:get', accountId, force),
+    upload: (accountId: string, variant: 'classic' | 'slim') =>
+      ipcRenderer.invoke('skin:upload', accountId, variant),
+    reset: (accountId: string) => ipcRenderer.invoke('skin:reset', accountId),
+  },
+  game: {
+    launch: () => ipcRenderer.invoke('game:launch'),
+    kill: () => ipcRenderer.invoke('game:kill'),
+    running: () => ipcRenderer.invoke('game:running'),
+    openDir: (dir) => ipcRenderer.invoke('game:openDir', dir),
+    onLaunchProgress: (cb) => {
+      const listener = (_e: unknown, p: Parameters<typeof cb>[0]) => cb(p)
+      ipcRenderer.on('launcher:launchProgress', listener)
+      return () => ipcRenderer.removeListener('launcher:launchProgress', listener)
+    },
+  },
+  mods: {
+    list: (gameDir, versionId) => ipcRenderer.invoke('mods:list', gameDir, versionId),
+    toggle: (filePath, enable) => ipcRenderer.invoke('mods:toggle', filePath, enable),
+    remove: (filePath) => ipcRenderer.invoke('mods:remove', filePath),
+    openDir: () => ipcRenderer.invoke('mods:openDir'),
+  },
+  dialog: {
+    pickJava: () => ipcRenderer.invoke('dialog:pickJava'),
+    pickDir: () => ipcRenderer.invoke('dialog:pickDir'),
+  },
+  win: {
+    minimize: () => ipcRenderer.send('win:minimize'),
+    toggleMaximize: () => ipcRenderer.send('win:toggleMaximize'),
+    close: () => ipcRenderer.send('win:close'),
+    isMaximized: () => ipcRenderer.invoke('win:isMaximized'),
+  },
+  log: {
+    openFolder: () => ipcRenderer.invoke('log:openFolder'),
+  },
+  onLog: (cb: (line: LogLine) => void) => {
+    const handler = (_e: unknown, line: LogLine) => cb(line)
+    ipcRenderer.on('launcher:log', handler)
+    return () => ipcRenderer.removeListener('launcher:log', handler)
+  },
+  onProgress: (cb: (p: DownloadProgress) => void) => {
+    const handler = (_e: unknown, p: DownloadProgress) => cb(p)
+    ipcRenderer.on('launcher:progress', handler)
+    return () => ipcRenderer.removeListener('launcher:progress', handler)
+  },
+  onGameExit: (cb: (code: number | null) => void) => {
+    const handler = (_e: unknown, code: number | null) => cb(code)
+    ipcRenderer.on('launcher:gameExit', handler)
+    return () => ipcRenderer.removeListener('launcher:gameExit', handler)
+  },
+}
+
+contextBridge.exposeInMainWorld('api', api)

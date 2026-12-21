@@ -1,0 +1,170 @@
+import type {
+  Account,
+  JavaInfo,
+  LaunchResult,
+  LaunchProgress,
+  LauncherConfig,
+  MemoryOptimizeResult,
+  LocalVersion,
+  ModFile,
+  RemoteVersion,
+  SystemInfo,
+  DownloadProgress,
+  DeviceCodeInfo,
+  LogLine,
+  SkinInfo,
+  ResourceSearchResult,
+  ResourceSource,
+  ResourceVersion,
+  ResourceType,
+} from './types'
+
+export type Source = 'official' | 'bmclapi'
+
+export interface ResourceSearchArgs {
+  type: ResourceType
+  source?: ResourceSource
+  query?: string
+  gameVersion?: string
+  loader?: string
+  offset?: number
+  limit?: number
+}
+
+export interface ResourceInstallArgs {
+  projectId: string
+  versionId?: string
+  type: ResourceType
+  source?: ResourceSource
+  gameVersion?: string
+  loader?: string
+}
+
+export interface AccountState {
+  accounts: Account[]
+  currentId: string
+}
+
+export interface OpResult {
+  ok: boolean
+  message: string
+  id?: string
+}
+
+export interface LauncherApi {
+  config: {
+    get(): Promise<LauncherConfig>
+    set(patch: Partial<LauncherConfig>): Promise<LauncherConfig>
+  }
+  system: {
+    info(): Promise<SystemInfo>
+    openExternal(url: string): Promise<void>
+    /** 立即执行一次内存优化 */
+    optimizeMemory(): Promise<MemoryOptimizeResult>
+  }
+  appearance: {
+    /** 选择并复制背景图片，返回新路径与预览图 */
+    pickBackground(): Promise<{ ok: boolean; path?: string; dataUrl?: string; message?: string }>
+    /** 读取当前背景图片的 data URL（空字符串表示无背景） */
+    getBackground(): Promise<string>
+  }
+  accounts: {
+    list(): Promise<AccountState>
+    setCurrent(id: string): Promise<AccountState>
+    remove(id: string): Promise<AccountState>
+  }
+  auth: {
+    offline(name: string): Promise<AccountState>
+    msWebLogin(clientId: string): Promise<AccountState>
+    msDeviceCode(clientId: string): Promise<DeviceCodeInfo>
+    msPoll(
+      clientId: string,
+      deviceCode: string,
+      interval: number,
+      expiresIn: number,
+    ): Promise<AccountState>
+    authlibLogin(server: string, username: string, password: string): Promise<AccountState>
+  }
+  versions: {
+    list(gameDir?: string): Promise<LocalVersion[]>
+    remove(gameDir: string | undefined, id: string): Promise<boolean>
+    manifest(source: Source): Promise<RemoteVersion[]>
+    install(id: string, gameDir: string | undefined, source: Source): Promise<OpResult>
+    installFabric(
+      mcVersion: string,
+      loaderVersion: string | undefined,
+      gameDir: string | undefined,
+      source: Source,
+    ): Promise<OpResult>
+    fabricLoaders(mcVersion: string): Promise<string[]>
+    forgeVersions(mcVersion: string): Promise<string[]>
+    neoforgeVersions(mcVersion: string): Promise<string[]>
+    installForge(
+      mcVersion: string,
+      version: string | undefined,
+      gameDir: string | undefined,
+      source: Source,
+    ): Promise<OpResult>
+    installNeoForge(
+      mcVersion: string,
+      version: string | undefined,
+      gameDir: string | undefined,
+      source: Source,
+    ): Promise<OpResult>
+  }
+  java: {
+    detect(custom?: string, deep?: boolean): Promise<JavaInfo[]>
+    probe(path: string): Promise<JavaInfo | null>
+  }
+  resources: {
+    search(args: ResourceSearchArgs): Promise<ResourceSearchResult>
+    versions(
+      projectId: string,
+      gameVersion?: string,
+      loader?: string,
+      source?: ResourceSource,
+    ): Promise<ResourceVersion[]>
+    install(args: ResourceInstallArgs): Promise<OpResult>
+    /** 校验 CurseForge API Key 是否有效 */
+    verifyKey(key: string): Promise<OpResult>
+  }
+  modpack: {
+    /** 弹出文件选择框并导入整合包（.mrpack / .zip） */
+    import(gameDir: string | undefined, fallbackVersionId?: string): Promise<OpResult>
+  }
+  skin: {
+    get(accountId: string, force?: boolean): Promise<SkinInfo>
+    upload(accountId: string, variant: 'classic' | 'slim'): Promise<SkinInfo | null>
+    reset(accountId: string): Promise<SkinInfo>
+  }
+  game: {
+    launch(): Promise<LaunchResult>
+    kill(): Promise<void>
+    running(): Promise<boolean>
+    openDir(dir?: string): Promise<void>
+    /** 订阅游戏启动进度，返回取消订阅函数 */
+    onLaunchProgress(cb: (p: LaunchProgress) => void): () => void
+  }
+  mods: {
+    list(gameDir: string | undefined, versionId?: string): Promise<ModFile[]>
+    toggle(filePath: string, enable: boolean): Promise<boolean>
+    remove(filePath: string): Promise<boolean>
+    openDir(): Promise<void>
+  }
+  dialog: {
+    pickJava(): Promise<string | null>
+    pickDir(): Promise<string | null>
+  }
+  win: {
+    minimize(): void
+    toggleMaximize(): void
+    close(): void
+    isMaximized(): Promise<boolean>
+  }
+  log: {
+    openFolder(): Promise<void>
+  }
+  onLog(cb: (line: LogLine) => void): () => void
+  onProgress(cb: (p: DownloadProgress) => void): () => void
+  onGameExit(cb: (code: number | null) => void): () => void
+}

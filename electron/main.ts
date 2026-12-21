@@ -1,0 +1,873 @@
+import './env'
+import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron'
+import path from 'node:path'
+import fs from 'node:fs'
+import os from 'node:os'
+import { loadConfig, saveConfig } from './core/config'
+import { ensureDir, resolveGameDir, versionsDir, LOG_DIR, APP_DIR, totalMemoryMB, freeMemoryMB } from './core/paths'
+import { scanVersions, deleteVersion } from './core/versions'
+import { detectJava, probeJava, pickJava, requiredJavaMajor } from './core/java'
+import { installVersion, installFabric, fetchRemoteManifest, fetchJson, hosts } from './core/download'
+import { fetchForgeVersions, fetchNeoForgeVersions, installForge, installNeoForge } from './core/loaders'
+import { searchResources, fetchResourceVersions, downloadResourceFile } from './core/modrinth'
+import { cfSearch, cfVersions, cfDownloadResource, verifyCurseForgeApiKey } from './core/curseforge'
+import { importModpack } from './core/modpack'
+import { launchGame, killGame, isGameRunning, setGameExitHandler, offlineUuid, type LaunchAccount } from './core/launch'
+import { watchGameWindow } from './core/gameWindow'
+import { optimizeMemory } from './core/memory'
+import { loadAccounts, upsertAccount, removeAccount, getAccount } from './core/accounts'
+import { requestDeviceCode, pollDeviceCode, loginWithMicrosoft, refreshMicrosoftToken } from './core/auth/microsoft'
+import { webLogin } from './core/auth/msWebLogin'
+import { friendlyAuthError } from './core/http'
+import { authlibLogin, ensureAuthlibJar, normalizeServer } from './core/auth/authlib'
+import { getSkin, uploadSkin, resetSkin, uploadOfflineAvatar } from './core/skin'
+import type { Account, ResourceSource, ResourceType } from '../src/shared/types'
+import { scanMods, toggleMod, deleteMod, ensureModsDir } from './core/mods'
+import { log, setLogSink } from './core/log'
+import type { DownloadProgress, LaunchProgress, MemoryOptimizeResult } from '../src/shared/types'
+
+// 允许主进程与渲染进程手动触发 GC，配合内存优化使用
+app.commandLine.appendSwitch('js-flags', '--expose-gc')
+
+let mainWindow: BrowserWindow | null = null
+/** 等待游戏窗口的轮询句柄 */
+let stopWindowWatch: (() => void) | null = null
+/** 是否由用户在启动器中主动结束游戏（用于抑制重复提示） */
+let manualKill = false
+
+// 捕获主进程异常，写入日志并尽量保持启动器运行，避免点击登录时直接退出
+process.on('uncaughtException', (err) => {
+  log('error', `主进程未捕获异常：${err.stack || err.message}`)
+})
+process.on('unhandledRejection', (reason) => {
+  const err = reason as Error
+  log('error', `未处理的 Promise 拒绝：${err?.stack || String(reason)}`)
+})
+
+const devUrl = process.env.VITE_DEV_SERVER_URL
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1120,
+    height: 720,
+    minWidth: 1000,
+    minHeight: 640,
+    frame: false,
+    show: true,
+    backgroundColor: '#eef1f6',
+    title: 'HyperZoLauncher',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      spellcheck: false,
+    },
+  })
+
+  mainWindow.once('ready-to-show', () => mainWindow?.show())
+
+  mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    log('error', `页面加载失败 [${code}] ${desc} ${url}`)
+  })
+  mainWindow.webContents.on('console-message', (_e, level, message) => {
+    if (level >= 2) log('error', `渲染进程: ${message}`)
+  })
+
+  if (devUrl) {
+    mainWindow.loadURL(devUrl)
+  } else {
+    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
+  }
+
+  mainWindow.on('closed', () => {
+    mainWindow = null
+  })
+}
+
+function sendProgress(p: DownloadProgress) {
+  mainWindow?.webContents.send('launcher:progress', p)
+}
+
+function sendLaunchProgress(p: LaunchProgress) {
+  mainWindow?.webContents.send('launcher:launchProgress', p)
+}
+
+/** 主动回收主进程与渲染进程的 V8 内存 */
+function collectGarbage() {
+  const g = global as unknown as { gc?: () => void }
+  try {
+    for (let i = 0; i < 2; i++) g.gc?.()
+  } catch {
+    /* 未启用 expose-gc 时忽略 */
+  }
+  mainWindow?.webContents.executeJavaScript('window.gc && window.gc()').catch(() => {})
+}
+
+function gameDirOf(explicit?: string) {
+  const cfg = loadConfig()
+  return resolveGameDir(explicit ?? cfg.gameDir)
+}
+
+/** 整合包版本带 modpack.json 标记，始终使用独立目录启动 */
+function isModpackVersion(rootDir: string, versionId?: string) {
+  if (!versionId) return false
+  return fs.existsSync(path.join(versionsDir(rootDir), versionId, 'modpack.json'))
+}
+
+/** 为 Forge / NeoForge 安装器挑选合适的 Java */
+async function resolveInstallerJava(mcVersion: string): Promise<string> {
+  const required = requiredJavaMajor(mcVersion)
+  const cfg = loadConfig()
+  if (cfg.javaPath && fs.existsSync(cfg.javaPath)) {
+    const info = await probeJava(cfg.javaPath)
+    if (info && info.major === required) return cfg.javaPath
+  }
+  const list = await detectJava()
+  const picked = pickJava(list, required)
+  if (!picked) {
+    throw new Error('未检测到可用的 Java，请先在设置中指定 Java 路径后再安装。')
+  }
+  return picked.path
+}
+
+/** 模组 / 光影 / 材质包的安装目录（遵循版本隔离） */
+function resourcesTargetDir(type: ResourceType): string {
+  const cfg = loadConfig()
+  const root = resolveGameDir(cfg.gameDir)
+  const isolated =
+    !!cfg.selectedVersion && (cfg.versionIsolation || isModpackVersion(root, cfg.selectedVersion))
+  const base = isolated ? path.join(versionsDir(root), cfg.selectedVersion) : root
+  const sub = type === 'mod' ? 'mods' : type === 'shader' ? 'shaderpacks' : 'resourcepacks'
+  return ensureDir(path.join(base, sub))
+}
+
+/** 解析当前账号为启动参数，令牌过期时自动刷新 */
+async function resolveLaunchAccount(): Promise<LaunchAccount> {
+  const cfg = loadConfig()
+  const acc = cfg.currentAccountId ? getAccount(cfg.currentAccountId) : null
+
+  if (!acc) {
+    const name = (cfg.playerName || 'Player').trim()
+    return { name, uuid: offlineUuid(name), accessToken: '0', userType: 'legacy' }
+  }
+
+  if (acc.type === 'offline') {
+    return {
+      name: acc.name,
+      uuid: acc.uuid || offlineUuid(acc.name),
+      accessToken: '0',
+      userType: 'legacy',
+    }
+  }
+
+  if (acc.type === 'microsoft') {
+    let { accessToken, uuid, name } = acc
+    if (!accessToken || (acc.expiresAt && acc.expiresAt < Date.now() + 60_000)) {
+      if (!acc.refreshToken) throw new Error('微软登录已过期，请重新登录。')
+      const refreshed = await refreshMicrosoftToken(cfg.microsoftClientId, acc.refreshToken)
+      const mc = await loginWithMicrosoft(refreshed.accessToken)
+      accessToken = mc.accessToken
+      uuid = mc.uuid
+      name = mc.name
+      upsertAccount({
+        ...acc,
+        accessToken,
+        uuid,
+        name,
+        refreshToken: refreshed.refreshToken,
+        expiresAt: Date.now() + 20 * 3600 * 1000,
+      })
+    }
+    return { name, uuid, accessToken, userType: 'msa' }
+  }
+
+  if (acc.type === 'authlib') {
+    const jar = await ensureAuthlibJar()
+    return {
+      name: acc.name,
+      uuid: acc.uuid,
+      accessToken: acc.accessToken,
+      userType: 'mojang',
+      authlibUrl: acc.authlibUrl,
+      authlibJar: jar,
+    }
+  }
+
+  throw new Error('未知的账号类型，请重新登录。')
+}
+
+function accountState() {
+  return { accounts: loadAccounts(), currentId: loadConfig().currentAccountId }
+}
+
+const IMAGE_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.gif': 'image/gif',
+}
+
+function imageToDataUrl(file: string): string {
+  const ext = path.extname(file).toLowerCase()
+  const mime = IMAGE_MIME[ext] || 'image/png'
+  return `data:${mime};base64,${fs.readFileSync(file).toString('base64')}`
+}
+
+function registerIpc() {
+  ipcMain.handle('config:get', () => loadConfig())
+  ipcMain.handle('config:set', (_e, patch) => saveConfig(patch))
+
+  ipcMain.handle('system:info', () => {
+    const cfg = loadConfig()
+    return {
+      totalMemoryMB: totalMemoryMB(),
+      freeMemoryMB: freeMemoryMB(),
+      os: `${os.type()} ${os.release()}`,
+      arch: os.arch(),
+      cpu: os.cpus()[0]?.model?.trim() || '未知',
+      gameDir: resolveGameDir(cfg.gameDir),
+    }
+  })
+
+  ipcMain.handle('versions:list', (_e, gameDir?: string) => {
+    return scanVersions(gameDirOf(gameDir))
+  })
+
+  ipcMain.handle('versions:remove', (_e, gameDir: string | undefined, id: string) => {
+    return deleteVersion(gameDirOf(gameDir), id)
+  })
+
+  ipcMain.handle('versions:manifest', async (_e, source: 'official' | 'bmclapi') => {
+    return fetchRemoteManifest(source)
+  })
+
+  ipcMain.handle(
+    'versions:install',
+    async (_e, id: string, gameDir: string | undefined, source: 'official' | 'bmclapi') => {
+      try {
+        await installVersion({
+          versionId: id,
+          gameDir: gameDirOf(gameDir),
+          source,
+          onProgress: sendProgress,
+        })
+        return { ok: true, message: '安装完成', id }
+      } catch (err) {
+        log('error', `安装失败：${(err as Error).message}`)
+        return { ok: false, message: `安装失败：${(err as Error).message}` }
+      }
+    },
+  )
+
+  ipcMain.handle(
+    'versions:installFabric',
+    async (
+      _e,
+      mc: string,
+      loader: string | undefined,
+      gameDir: string | undefined,
+      source: 'official' | 'bmclapi',
+    ) => {
+      try {
+        const id = await installFabric(gameDirOf(gameDir), mc, loader, source, sendProgress)
+        return { ok: true, message: '安装完成', id }
+      } catch (err) {
+        log('error', `Fabric 安装失败：${(err as Error).message}`)
+        return { ok: false, message: `安装失败：${(err as Error).message}` }
+      }
+    },
+  )
+
+  ipcMain.handle('versions:fabricLoaders', async (_e, mc: string) => {
+    try {
+      const data = await fetchJson<Array<{ loader: { version: string; stable: boolean } }>>(
+        `${hosts('official').fabricMeta}/versions/loader/${mc}`,
+      )
+      return data.filter((d) => d.loader.stable).map((d) => d.loader.version)
+    } catch {
+      return []
+    }
+  })
+
+  ipcMain.handle('versions:forgeVersions', async (_e, mc: string) => {
+    try {
+      return await fetchForgeVersions(mc)
+    } catch (err) {
+      log('warn', `获取 Forge 版本列表失败：${(err as Error).message}`)
+      return []
+    }
+  })
+
+  ipcMain.handle('versions:neoforgeVersions', async (_e, mc: string) => {
+    try {
+      return await fetchNeoForgeVersions(mc)
+    } catch (err) {
+      log('warn', `获取 NeoForge 版本列表失败：${(err as Error).message}`)
+      return []
+    }
+  })
+
+  ipcMain.handle(
+    'versions:installForge',
+    async (_e, mc: string, version: string | undefined, gameDir: string | undefined, source: 'official' | 'bmclapi') => {
+      try {
+        const javaPath = await resolveInstallerJava(mc)
+        const id = await installForge({
+          mc,
+          version,
+          gameDir: gameDirOf(gameDir),
+          javaPath,
+          source,
+          onProgress: sendProgress,
+        })
+        return { ok: true, message: `Forge 安装完成：${id}`, id }
+      } catch (err) {
+        log('error', `Forge 安装失败：${(err as Error).message}`)
+        return { ok: false, message: `安装失败：${(err as Error).message}` }
+      }
+    },
+  )
+
+  ipcMain.handle(
+    'versions:installNeoForge',
+    async (_e, mc: string, version: string | undefined, gameDir: string | undefined, source: 'official' | 'bmclapi') => {
+      try {
+        const javaPath = await resolveInstallerJava(mc)
+        const id = await installNeoForge({
+          mc,
+          version,
+          gameDir: gameDirOf(gameDir),
+          javaPath,
+          source,
+          onProgress: sendProgress,
+        })
+        return { ok: true, message: `NeoForge 安装完成：${id}`, id }
+      } catch (err) {
+        log('error', `NeoForge 安装失败：${(err as Error).message}`)
+        return { ok: false, message: `安装失败：${(err as Error).message}` }
+      }
+    },
+  )
+
+  ipcMain.handle('java:detect', async (_e, custom?: string, deep?: boolean) => detectJava(custom, !!deep))
+  ipcMain.handle('java:probe', async (_e, p: string) => probeJava(p))
+
+  ipcMain.handle(
+    'resources:search',
+    async (
+      _e,
+      args: {
+        type: ResourceType
+        source?: ResourceSource
+        query?: string
+        gameVersion?: string
+        loader?: string
+        offset?: number
+        limit?: number
+      },
+    ) => {
+      try {
+        return args.source === 'curseforge' ? await cfSearch(args) : await searchResources(args)
+      } catch (err) {
+        log('error', `资源搜索失败：${(err as Error).message}`)
+        throw err
+      }
+    },
+  )
+
+  ipcMain.handle(
+    'resources:versions',
+    async (_e, projectId: string, gameVersion?: string, loader?: string, source?: ResourceSource) => {
+      try {
+        return source === 'curseforge'
+          ? await cfVersions(projectId, { gameVersion, loader })
+          : await fetchResourceVersions(projectId, { gameVersion, loader })
+      } catch (err) {
+        log('error', `获取资源版本失败：${(err as Error).message}`)
+        throw err
+      }
+    },
+  )
+
+  ipcMain.handle('resources:verifyCfKey', async (_e, key: string) => {
+    const result = await verifyCurseForgeApiKey(key)
+    log(result.ok ? 'info' : 'warn', `CurseForge API Key 校验：${result.message}`)
+    return result
+  })
+
+  ipcMain.handle(
+    'resources:install',
+    async (
+      _e,
+      args: {
+        projectId: string
+        versionId?: string
+        type: ResourceType
+        source?: ResourceSource
+        gameVersion?: string
+        loader?: string
+      },
+    ) => {
+      try {
+        const cfg = loadConfig()
+        if (args.type === 'modpack') {
+          const cache = ensureDir(path.join(APP_DIR, 'cache', 'modpacks'))
+          const dl =
+            args.source === 'curseforge'
+              ? await cfDownloadResource({
+                  projectId: args.projectId,
+                  versionId: args.versionId,
+                  type: 'modpack',
+                  destDir: cache,
+                  gameVersion: args.gameVersion,
+                  onProgress: sendProgress,
+                })
+              : await downloadResourceFile({
+                  projectId: args.projectId,
+                  versionId: args.versionId,
+                  type: 'modpack',
+                  destDir: cache,
+                  gameVersion: args.gameVersion,
+                  onProgress: sendProgress,
+                })
+          const result = await importModpack({
+            filePath: dl.filePath,
+            gameDir: cfg.gameDir,
+            fallbackVersionId: cfg.selectedVersion,
+            javaPath: cfg.javaPath || undefined,
+            source: cfg.downloadSource,
+            onProgress: sendProgress,
+          })
+          if (result.ok && result.versionId) saveConfig({ selectedVersion: result.versionId })
+          return { ok: result.ok, message: result.message, id: result.versionId }
+        }
+        const destDir = resourcesTargetDir(args.type)
+        const { filePath } =
+          args.source === 'curseforge'
+            ? await cfDownloadResource({
+                projectId: args.projectId,
+                versionId: args.versionId,
+                type: args.type,
+                destDir,
+                gameVersion: args.gameVersion,
+                loader: args.loader,
+                onProgress: sendProgress,
+              })
+            : await downloadResourceFile({
+                projectId: args.projectId,
+                versionId: args.versionId,
+                type: args.type,
+                destDir,
+                gameVersion: args.gameVersion,
+                loader: args.loader,
+                onProgress: sendProgress,
+              })
+        return { ok: true, message: `已下载到 ${destDir}：${path.basename(filePath)}`, id: path.basename(filePath) }
+      } catch (err) {
+        log('error', `资源下载失败：${(err as Error).message}`)
+        return { ok: false, message: `下载失败：${(err as Error).message}` }
+      }
+    },
+  )
+
+  ipcMain.handle('modpack:import', async (_e, gameDir: string | undefined, fallbackVersionId?: string) => {
+    const picked = await dialog.showOpenDialog(mainWindow!, {
+      title: '选择 Minecraft 整合包',
+      filters: [{ name: 'Minecraft 整合包', extensions: ['mrpack', 'zip'] }],
+      properties: ['openFile'],
+    })
+    if (picked.canceled || !picked.filePaths[0]) return { ok: false, message: '已取消导入' }
+    try {
+      const cfg = loadConfig()
+      const result = await importModpack({
+        filePath: picked.filePaths[0],
+        gameDir: gameDirOf(gameDir),
+        fallbackVersionId: fallbackVersionId ?? cfg.selectedVersion,
+        javaPath: cfg.javaPath || undefined,
+        source: cfg.downloadSource,
+        onProgress: sendProgress,
+      })
+      if (result.ok && result.versionId) saveConfig({ selectedVersion: result.versionId })
+      return { ok: result.ok, message: result.message, id: result.versionId }
+    } catch (err) {
+      log('error', `整合包导入失败：${(err as Error).message}`)
+      return { ok: false, message: `导入失败：${(err as Error).message}` }
+    }
+  })
+
+  ipcMain.handle('game:launch', async () => {
+    const cfg = loadConfig()
+    if (!cfg.selectedVersion) return { ok: false, message: '请先选择一个游戏版本。' }
+
+    stopWindowWatch?.()
+    stopWindowWatch = null
+    manualKill = false
+    sendLaunchProgress({ stage: 'account', message: '正在验证登录状态…', percent: 6 })
+
+    let account: LaunchAccount
+    try {
+      account = await resolveLaunchAccount()
+    } catch (err) {
+      const message = friendlyAuthError(err).message
+      sendLaunchProgress({ stage: 'error', message, percent: 100 })
+      return { ok: false, message }
+    }
+
+    if (cfg.autoMemoryOptimize) {
+      sendLaunchProgress({ stage: 'prepare', message: '正在优化内存…', percent: 12 })
+      const optimized = await optimizeMemory()
+      log('info', `启动前内存优化：${optimized.message}`)
+    }
+    collectGarbage()
+
+    sendLaunchProgress({ stage: 'prepare', message: '正在准备游戏环境…', percent: 18 })
+    const javaPath = cfg.versionJava[cfg.selectedVersion] || cfg.javaPath
+    const isolation =
+      cfg.versionIsolation || isModpackVersion(resolveGameDir(cfg.gameDir), cfg.selectedVersion)
+    const result = await launchGame({
+      versionId: cfg.selectedVersion,
+      account,
+      javaPath,
+      memoryMB: cfg.memoryMB,
+      gameDir: resolveGameDir(cfg.gameDir),
+      jvmArgs: cfg.jvmArgs,
+      width: cfg.gameWidth,
+      height: cfg.gameHeight,
+      fullscreen: cfg.fullscreen,
+      versionIsolation: isolation,
+      onStage: (message, percent) =>
+        sendLaunchProgress({ stage: 'prepare', message, percent: percent ?? 30 }),
+    })
+
+    if (!result.ok) {
+      sendLaunchProgress({ stage: 'error', message: result.message, percent: 100 })
+      return result
+    }
+
+    if (cfg.keepLauncherOpen) {
+      sendLaunchProgress({
+        stage: 'window',
+        message: '游戏已启动（已设置为保留启动器窗口）',
+        percent: 100,
+      })
+      return result
+    }
+
+    // 不立即最小化：先轮询游戏窗口，出现后再最小化启动器
+    sendLaunchProgress({
+      stage: 'waiting',
+      message: '游戏已启动，正在等待游戏窗口出现…',
+      percent: 80,
+    })
+    stopWindowWatch = watchGameWindow({
+      timeoutMs: 240000,
+      isAlive: isGameRunning,
+      onFound: (title) => {
+        log('info', `检测到游戏窗口：${title}`)
+        sendLaunchProgress({ stage: 'window', message: `已检测到游戏窗口：${title}`, percent: 100 })
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize()
+      },
+      onTimeout: () => {
+        log('warn', '等待游戏窗口超时，启动器保持打开')
+        sendLaunchProgress({
+          stage: 'window',
+          message: '暂未检测到游戏窗口，启动器将保持打开，可手动最小化。',
+          percent: 100,
+        })
+      },
+      onExit: () => {
+        log('warn', '游戏在窗口出现前退出')
+        sendLaunchProgress({
+          stage: 'exit',
+          message: '游戏进程已退出，请查看日志排查原因。',
+          percent: 100,
+        })
+      },
+    })
+    return result
+  })
+
+  ipcMain.handle('game:kill', () => {
+    manualKill = true
+    stopWindowWatch?.()
+    stopWindowWatch = null
+    return killGame()
+  })
+  ipcMain.handle('game:running', () => isGameRunning())
+
+  ipcMain.handle('game:openDir', async (_e, dir?: string) => {
+    const target = dir || gameDirOf()
+    ensureDir(target)
+    await shell.openPath(target)
+  })
+
+  ipcMain.handle('mods:list', (_e, gameDir: string | undefined, versionId?: string) =>
+    scanMods(gameDirOf(gameDir), versionId, loadConfig().versionIsolation),
+  )
+  ipcMain.handle('mods:toggle', (_e, filePath: string, enable: boolean) => toggleMod(undefined, filePath, enable))
+  ipcMain.handle('mods:remove', (_e, filePath: string) => deleteMod(filePath))
+  ipcMain.handle('mods:openDir', async () => {
+    const cfg = loadConfig()
+    const dir = ensureModsDir(cfg.gameDir, cfg.selectedVersion, cfg.versionIsolation)
+    await shell.openPath(dir)
+  })
+
+  ipcMain.handle('system:optimizeMemory', async (): Promise<MemoryOptimizeResult> => {
+    collectGarbage()
+    const res = await optimizeMemory()
+    collectGarbage()
+    return res
+  })
+
+  ipcMain.handle('system:openExternal', async (_e, url: string) => {
+    if (/^https?:\/\//i.test(url)) await shell.openExternal(url)
+  })
+
+  ipcMain.handle('appearance:pickBackground', async () => {
+    const options = {
+      title: '选择启动器背景图片',
+      filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
+      properties: ['openFile' as const],
+    }
+    const res = mainWindow
+      ? await dialog.showOpenDialog(mainWindow, options)
+      : await dialog.showOpenDialog(options)
+    if (res.canceled || !res.filePaths[0]) return { ok: false, message: '已取消选择' }
+    const src = res.filePaths[0]
+    try {
+      const stat = fs.statSync(src)
+      if (stat.size > 25 * 1024 * 1024) return { ok: false, message: '图片不能超过 25 MB' }
+      const ext = path.extname(src).toLowerCase() || '.png'
+      const dir = ensureDir(path.join(app.getPath('userData'), 'appearance'))
+      const dest = path.join(dir, `background${ext}`)
+      fs.copyFileSync(src, dest)
+      log('info', `设置启动器背景：${src}`)
+      return { ok: true, path: dest, dataUrl: imageToDataUrl(dest) }
+    } catch (err) {
+      return { ok: false, message: `设置背景失败：${(err as Error).message}` }
+    }
+  })
+
+  ipcMain.handle('appearance:getBackground', () => {
+    const file = loadConfig().backgroundImage
+    if (!file || !fs.existsSync(file)) return ''
+    try {
+      if (fs.statSync(file).size > 25 * 1024 * 1024) return ''
+      return imageToDataUrl(file)
+    } catch {
+      return ''
+    }
+  })
+
+  ipcMain.handle('accounts:list', () => accountState())
+
+  ipcMain.handle('accounts:setCurrent', (_e, id: string) => {
+    saveConfig({ currentAccountId: id })
+    const acc = getAccount(id)
+    if (acc) saveConfig({ playerName: acc.name })
+    return accountState()
+  })
+
+  ipcMain.handle('accounts:remove', (_e, id: string) => {
+    removeAccount(id)
+    if (loadConfig().currentAccountId === id) {
+      const rest = loadAccounts()
+      saveConfig({ currentAccountId: rest[0]?.id || '' })
+    }
+    return accountState()
+  })
+
+  ipcMain.handle('auth:offline', (_e, name: string) => {
+    const n = (name || '').trim()
+    if (!n) throw new Error('请输入玩家名称')
+    const acc: Account = {
+      id: `offline-${n.toLowerCase()}`,
+      type: 'offline',
+      name: n,
+      uuid: offlineUuid(n),
+      accessToken: '0',
+      expiresAt: 0,
+    }
+    upsertAccount(acc)
+    saveConfig({ currentAccountId: acc.id, playerName: n })
+    return accountState()
+  })
+
+  ipcMain.handle('auth:ms:deviceCode', async (_e, clientId: string) => {
+    try {
+      return await requestDeviceCode(clientId)
+    } catch (err) {
+      log('error', `获取设备代码失败：${(err as Error).message}`)
+      throw friendlyAuthError(err)
+    }
+  })
+
+  ipcMain.handle(
+    'auth:ms:poll',
+    async (_e, clientId: string, deviceCode: string, interval: number, expiresIn: number) => {
+      try {
+        const token = await pollDeviceCode(clientId, deviceCode, interval, expiresIn)
+        const mc = await loginWithMicrosoft(token.accessToken)
+        const acc: Account = {
+          id: `ms-${mc.uuid}`,
+          type: 'microsoft',
+          name: mc.name,
+          uuid: mc.uuid,
+          accessToken: mc.accessToken,
+          refreshToken: token.refreshToken,
+          expiresAt: Date.now() + 20 * 3600 * 1000,
+        }
+        upsertAccount(acc)
+        saveConfig({ currentAccountId: acc.id, playerName: mc.name })
+        return accountState()
+      } catch (err) {
+        log('error', `微软设备码登录失败：${(err as Error).message}`)
+        throw friendlyAuthError(err)
+      }
+    },
+  )
+
+  ipcMain.handle('auth:ms:webLogin', async (_e, clientId: string) => {
+    try {
+      const token = await webLogin(clientId)
+      const mc = await loginWithMicrosoft(token.accessToken)
+      const acc: Account = {
+        id: `ms-${mc.uuid}`,
+        type: 'microsoft',
+        name: mc.name,
+        uuid: mc.uuid,
+        accessToken: mc.accessToken,
+        refreshToken: token.refreshToken,
+        expiresAt: Date.now() + 20 * 3600 * 1000,
+      }
+      upsertAccount(acc)
+      saveConfig({ currentAccountId: acc.id, playerName: mc.name })
+      log('info', `微软账号登录成功：${mc.name}（${mc.uuid}）`)
+      return accountState()
+    } catch (err) {
+      log('error', `微软网页登录失败：${(err as Error).message}`)
+      throw friendlyAuthError(err)
+    }
+  })
+
+  ipcMain.handle(
+    'auth:authlib:login',
+    async (_e, server: string, username: string, password: string) => {
+      const profile = await authlibLogin(server, username, password)
+      const url = normalizeServer(server)
+      const acc: Account = {
+        id: `al-${url}-${profile.id}`,
+        type: 'authlib',
+        name: profile.name,
+        uuid: profile.id,
+        accessToken: profile.accessToken,
+        clientToken: profile.clientToken,
+        authlibUrl: url,
+        authlibName: profile.serverName,
+        expiresAt: 0,
+      }
+      upsertAccount(acc)
+      saveConfig({ currentAccountId: acc.id, playerName: profile.name, authlibServer: url })
+      return accountState()
+    },
+  )
+
+  ipcMain.handle('skin:get', async (_e, accountId: string, force?: boolean) =>
+    getSkin(accountId, !!force),
+  )
+
+  ipcMain.handle('skin:upload', async (_e, accountId: string, variant: 'classic' | 'slim') => {
+    const offline = getAccount(accountId)?.type === 'offline'
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: offline ? '选择本地头像图片' : '选择皮肤文件',
+      filters: offline
+        ? [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'] }]
+        : [{ name: '皮肤图片', extensions: ['png'] }],
+      properties: ['openFile'],
+    })
+    if (result.canceled || !result.filePaths[0]) return null
+    return offline
+      ? uploadOfflineAvatar(accountId, result.filePaths[0])
+      : uploadSkin(accountId, result.filePaths[0], variant === 'slim' ? 'slim' : 'classic')
+  })
+
+  ipcMain.handle('skin:reset', async (_e, accountId: string) => resetSkin(accountId))
+
+  ipcMain.handle('dialog:pickJava', async () => {
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: '选择 Java 可执行文件',
+      properties: ['openFile'],
+      filters: [{ name: 'Java', extensions: ['exe'] }],
+    })
+    if (result.canceled || !result.filePaths[0]) return null
+    return result.filePaths[0]
+  })
+
+  ipcMain.handle('dialog:pickDir', async () => {
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: '选择文件夹',
+      properties: ['openDirectory'],
+    })
+    if (result.canceled || !result.filePaths[0]) return null
+    return result.filePaths[0]
+  })
+
+  ipcMain.handle('log:openFolder', async () => {
+    ensureDir(LOG_DIR)
+    await shell.openPath(LOG_DIR)
+  })
+
+  ipcMain.handle('win:isMaximized', () => mainWindow?.isMaximized() ?? false)
+  ipcMain.on('win:minimize', () => mainWindow?.minimize())
+  ipcMain.on('win:toggleMaximize', () => {
+    if (!mainWindow) return
+    if (mainWindow.isMaximized()) mainWindow.unmaximize()
+    else mainWindow.maximize()
+  })
+  ipcMain.on('win:close', () => mainWindow?.close())
+}
+
+setLogSink((level, text) => {
+  mainWindow?.webContents.send('launcher:log', { level, text, time: Date.now() })
+})
+
+setGameExitHandler((code) => {
+  if (manualKill) {
+    manualKill = false
+    return
+  }
+  mainWindow?.webContents.send('launcher:gameExit', code)
+})
+
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.focus()
+    }
+  })
+
+  app.whenReady().then(() => {
+    registerIpc()
+    createWindow()
+    log('info', 'PlainCraft 启动器已就绪')
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    })
+  })
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit()
+  })
+
+  app.on('will-quit', () => {
+    stopWindowWatch?.()
+    stopWindowWatch = null
+  })
+}

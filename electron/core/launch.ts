@@ -1,0 +1,331 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import { spawn, type ChildProcess } from 'node:child_process'
+import {
+  assetsDir,
+  ensureDir,
+  isolatedGameDir,
+  librariesDir,
+  resolveGameDir,
+  versionsDir,
+} from './paths'
+import { findClientJar, mavenToPath, resolveVersionJson, type RawVersionJson } from './versions'
+import { checkRules, resolveArgs } from './rules'
+import { log } from './log'
+import { probeJava, requiredJavaMajor } from './java'
+import type { LaunchResult } from '../../src/shared/types'
+
+export interface LaunchAccount {
+  name: string
+  uuid: string
+  accessToken: string
+  userType: 'msa' | 'mojang' | 'legacy'
+  /** 外置登录站点地址，存在时注入 authlib-injector */
+  authlibUrl?: string
+  /** authlib-injector.jar 本地路径 */
+  authlibJar?: string
+}
+
+export interface LaunchOptions {
+  versionId: string
+  account: LaunchAccount
+  javaPath?: string
+  memoryMB: number
+  gameDir?: string
+  jvmArgs?: string
+  width: number
+  height: number
+  fullscreen: boolean
+  /** 版本隔离：游戏目录切换到 versions/<版本名>/ */
+  versionIsolation?: boolean
+  /** 启动阶段回调，用于向界面报告实时进度 */
+  onStage?: (message: string, percent?: number) => void
+}
+
+export function offlineUuid(name: string): string {
+  const hex = crypto.createHash('md5').update(`OfflinePlayer:${name}`, 'utf8').digest('hex')
+  const chars = hex.split('')
+  chars[12] = '3'
+  chars[16] = ((parseInt(chars[16], 16) & 0x3) | 0x8).toString(16)
+  const s = chars.join('')
+  return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20)}`
+}
+
+interface BuildResult {
+  javaArgs: string[]
+  mainClass: string
+  gameArgs: string[]
+  classpath: string
+  nativesDir: string
+}
+
+export function buildLaunchCommand(
+  json: RawVersionJson,
+  opts: {
+    versionId: string
+    account: LaunchAccount
+    /** .minecraft 根目录：库、资源、版本都从这里读 */
+    rootDir: string
+    /** 实际游戏目录（版本隔离时是 versions/<版本名>） */
+    gameDir: string
+    memoryMB: number
+    jvmArgs?: string
+    width: number
+    height: number
+    fullscreen: boolean
+  },
+): BuildResult {
+  const { versionId, gameDir, rootDir, account } = opts
+  const libRoot = librariesDir(rootDir)
+  const nativesDir = ensureDir(path.join(versionsDir(rootDir), versionId, 'natives'))
+  const assetRoot = assetsDir(rootDir)
+
+  // ---- classpath ----
+  const cpEntries: string[] = []
+  const missing: string[] = []
+  for (const lib of json.libraries || []) {
+    if (!checkRules(lib.rules)) continue
+    if (lib.natives) continue
+    const artifact = lib.downloads?.artifact
+    const rel = artifact?.path || (lib.name ? mavenToPath(lib.name) : null)
+    if (!rel) continue
+    const full = path.join(libRoot, rel.replace(/\//g, path.sep))
+    if (fs.existsSync(full)) cpEntries.push(full)
+    else missing.push(lib.name || rel)
+  }
+  if (missing.length) {
+    log('warn', `缺少 ${missing.length} 个依赖库，可能导致启动失败：${missing.slice(0, 3).join(', ')}…`)
+  }
+  const clientJar = findClientJar(rootDir, versionId)
+  if (clientJar) cpEntries.push(clientJar)
+  else log('warn', '未找到客户端 jar，启动可能失败')
+
+  const classpath = cpEntries.join(path.delimiter)
+  const assetIndex = json.assetIndex?.id || json.assets || 'legacy'
+
+  const vars: Record<string, string> = {
+    auth_player_name: account.name,
+    version_name: versionId,
+    game_directory: gameDir,
+    assets_root: assetRoot,
+    game_assets: path.join(assetRoot, 'virtual', 'legacy'),
+    assets_index_name: assetIndex,
+    auth_uuid: account.uuid,
+    auth_access_token: account.accessToken || '0',
+    auth_session: account.accessToken ? `token:${account.accessToken}` : '-',
+    user_type: account.userType,
+    version_type: json.type || 'release',
+    natives_directory: nativesDir,
+    launcher_name: 'HyperZoLauncher',
+    launcher_version: '1.0.0',
+    classpath,
+    classpath_separator: path.delimiter,
+    library_directory: libRoot,
+    resolution_width: String(opts.width),
+    resolution_height: String(opts.height),
+    user_properties: '{}',
+    auth_xuid: '0',
+    clientid: '0',
+    auth_player_uuid: account.uuid,
+  }
+
+  const applyVars = (s: string) =>
+    s.replace(/\$\{([^}]+)\}/g, (whole, key: string) => (key in vars ? vars[key] : whole))
+
+  // ---- JVM 参数 ----
+  const features = {
+    is_demo_user: false,
+    has_custom_resolution: opts.width > 0 && opts.height > 0,
+    has_quick_plays_support: false,
+    is_quick_play_singleplayer: false,
+    is_quick_play_multiplayer: false,
+    is_quick_play_realms: false,
+  }
+
+  const userJvm = (opts.jvmArgs || '')
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+  const javaArgs: string[] = []
+  if (opts.memoryMB > 0) {
+    javaArgs.push(`-Xmx${opts.memoryMB}M`)
+  }
+  javaArgs.push('-Dfile.encoding=UTF-8')
+  javaArgs.push(...userJvm.filter((a) => !/^-Xm[xns]/.test(a) && !a.startsWith('-Dfile.encoding')))
+
+  // 外置登录：注入 authlib-injector
+  if (account.authlibUrl && account.authlibJar && fs.existsSync(account.authlibJar)) {
+    javaArgs.push(`-javaagent:${account.authlibJar}=${account.authlibUrl}`)
+  }
+
+  let jvmFromJson: string[] = []
+  if (json.arguments?.jvm) {
+    jvmFromJson = resolveArgs(json.arguments.jvm, features).map(applyVars)
+  }
+  // 确保最终带上 -Djava.library.path 与 -cp
+  const joined = jvmFromJson.join(' ')
+  if (!joined.includes('-Djava.library.path')) {
+    javaArgs.push(`-Djava.library.path=${nativesDir}`)
+  }
+  javaArgs.push(...jvmFromJson)
+  if (!/-cp|-classpath/.test(joined)) {
+    javaArgs.push('-cp', classpath)
+  }
+
+  // ---- 游戏参数 ----
+  let gameArgs: string[] = []
+  if (json.arguments?.game) {
+    gameArgs = resolveArgs(json.arguments.game, features).map(applyVars)
+  } else if (json.minecraftArguments) {
+    gameArgs = json.minecraftArguments.split(/\s+/).filter(Boolean).map(applyVars)
+  } else {
+    gameArgs = [
+      '--username',
+      account.name,
+      '--version',
+      versionId,
+      '--gameDir',
+      gameDir,
+      '--assetsDir',
+      assetRoot,
+      '--assetIndex',
+      assetIndex,
+      '--uuid',
+      vars.auth_uuid,
+      '--accessToken',
+      '0',
+      '--userType',
+      'legacy',
+      '--versionType',
+      json.type || 'release',
+    ].map(applyVars)
+  }
+
+  if (opts.fullscreen && !gameArgs.includes('--fullscreen')) {
+    gameArgs.push('--fullscreen')
+  }
+
+  const mainClass = json.mainClass || 'net.minecraft.client.main.Main'
+  return { javaArgs, mainClass, gameArgs, classpath, nativesDir }
+}
+
+let runningProcess: ChildProcess | null = null
+let exitHandler: ((code: number | null) => void) | null = null
+
+export function setGameExitHandler(fn: (code: number | null) => void) {
+  exitHandler = fn
+}
+
+export function isGameRunning() {
+  return !!runningProcess && runningProcess.exitCode === null
+}
+
+export function killGame() {
+  if (runningProcess && runningProcess.exitCode === null) {
+    runningProcess.kill()
+    runningProcess = null
+    log('warn', '已终止游戏进程')
+  }
+}
+
+export async function launchGame(opts: LaunchOptions): Promise<LaunchResult> {
+  const rootDir = resolveGameDir(opts.gameDir)
+  const gameDir = opts.versionIsolation
+    ? isolatedGameDir(rootDir, opts.versionId)
+    : rootDir
+  ensureDir(gameDir)
+
+  const resolved = resolveVersionJson(rootDir, opts.versionId)
+  if (!resolved) {
+    return { ok: false, message: `未找到版本 ${opts.versionId}，请先在版本管理中安装。` }
+  }
+  const json = resolved.json
+  opts.onStage?.('已读取版本信息，正在检查 Java 环境…', 30)
+
+  // ---- Java ----
+  const required = requiredJavaMajor(opts.versionId, json.javaVersion?.majorVersion)
+  let javaPath = opts.javaPath || ''
+  if (!javaPath) {
+    const detected = await probeJava(path.join(process.env.JAVA_HOME || '', 'bin', 'java.exe'))
+    javaPath = detected?.path || ''
+  }
+  if (!javaPath || !fs.existsSync(javaPath)) {
+    return { ok: false, message: '未找到可用的 Java，请在设置中指定 Java 路径。' }
+  }
+  const info = await probeJava(javaPath)
+  if (!info) {
+    return { ok: false, message: `无法执行 Java：${javaPath}` }
+  }
+  if (info.major < required) {
+    return {
+      ok: false,
+      message: `该版本需要 Java ${required} 或更高，当前为 Java ${info.major}。请在设置中切换 Java。`,
+    }
+  }
+
+  log('info', `准备启动 ${opts.versionId}`)
+  log('info', `Java: ${info.version} (${info.vendor}) @ ${javaPath}`)
+  log('info', `游戏目录: ${gameDir}`)
+  log('info', `账号: ${opts.account.name} (${opts.account.userType}${opts.account.authlibUrl ? ' / 外置登录' : ''})`)
+  opts.onStage?.('Java 环境正常，正在构建启动参数…', 50)
+
+  const built = buildLaunchCommand(json, {
+    versionId: opts.versionId,
+    account: opts.account,
+    rootDir,
+    gameDir,
+    memoryMB: opts.memoryMB,
+    jvmArgs: opts.jvmArgs,
+    width: opts.width,
+    height: opts.height,
+    fullscreen: opts.fullscreen,
+  })
+
+  const args = [...built.javaArgs, built.mainClass, ...built.gameArgs]
+  log('info', `JVM 参数: ${built.javaArgs.join(' ')}`)
+  log('info', `主类: ${built.mainClass}`)
+  log('info', `游戏参数: ${built.gameArgs.join(' ')}`)
+
+  return new Promise((resolve) => {
+    let child: ChildProcess
+    try {
+      opts.onStage?.('正在启动 Java 游戏进程…', 65)
+      child = spawn(javaPath, args, {
+        cwd: gameDir,
+        windowsHide: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch (err) {
+      resolve({ ok: false, message: `启动失败：${(err as Error).message}` })
+      return
+    }
+    runningProcess = child
+    opts.onStage?.('游戏进程已启动，正在等待游戏窗口…', 75)
+
+    const handleChunk = (chunk: Buffer) => {
+      const text = chunk.toString('utf8')
+      for (const line of text.split(/\r?\n/)) {
+        if (line.trim()) log('game', line)
+      }
+    }
+    child.stdout?.on('data', handleChunk)
+    child.stderr?.on('data', handleChunk)
+
+    child.on('error', (err) => {
+      log('error', `进程错误：${err.message}`)
+      resolve({ ok: false, message: `无法启动 Java 进程：${err.message}` })
+    })
+
+    child.on('spawn', () => {
+      resolve({ ok: true, message: '启动成功', pid: child.pid })
+    })
+
+    child.on('exit', (code) => {
+      log(code === 0 ? 'info' : 'error', `游戏进程已退出，退出码 ${code}`)
+      if (runningProcess === child) runningProcess = null
+      exitHandler?.(code)
+    })
+  })
+}
