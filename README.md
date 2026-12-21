@@ -1,1 +1,224 @@
-# HyperZoLancher
+# HyperZoLauncher
+
+Minecraft 启动器，基于 Electron + React + TypeScript 构建。
+支持原版与主流模组加载器安装、正版 / 离线 / 外置登录、Modrinth 与 CurseForge 资源下载、整合包导入以及实时下载与启动进度显示。
+
+- 版本：1.0.0
+- 平台：Windows
+- 数据独立：便携版所有配置、账号、游戏文件都与 exe 放在同一目录，复制整个文件夹即可迁移
+
+---
+
+## 功能特性
+
+### 账号
+
+- 离线登录：自定义玩家名
+- 微软正版登录：网页 OAuth2 + PKCE 授权，支持设备码作为备用方式
+- Authlib 外置登录：兼容 LittleSkin 等 Yggdrasil 服务端
+- 皮肤：微软账号自动拉取正版皮肤；离线账号支持上传本地图片作为头像
+- 头像显示为皮肤头部的正面形象，而非完整贴图
+
+### 版本管理
+
+- 原版游戏下载：官方源 / BMCLAPI 镜像可选
+- 模组加载器：
+  - Fabric：可选择 Loader 核心版本
+  - Forge：可选择核心版本，通过官方安装器安装
+  - NeoForge：可选择核心版本，通过官方安装器安装
+- 版本隔离：开启后每个版本使用独立的 `mods`、`saves`、`config` 等目录
+- 版本删除、打开版本目录、缺失主文件提示
+
+### 资源下载
+
+- 资源站切换：Modrinth / CurseForge
+- 资源类型：模组、光影、材质包、整合包
+- 支持按 Minecraft 版本与加载器筛选
+- 基于依赖关系自动下载前置模组
+- 整合包导入：
+  - `.mrpack`（Modrinth）
+  - 通用 zip 整合包
+  - CurseForge `manifest.json` 整合包
+
+### 启动与运行
+
+- 全量 Java 检测：扫描系统环境变量、注册表、常见安装目录以及便携版 JDK
+- 按版本自动匹配 Java 版本（Java 8 / 17 / 21 等）
+- 实时启动进度：下载与启动各阶段可见，游戏窗口出现后启动器才最小化
+- 游戏运行中可在启动器内直接结束游戏
+- 实时下载进度浮窗：百分比、速度、已下载 / 总字节数，切换页面后仍然可见
+- 内存优化：EmptyWorkingSet + GC 回收，可选择在游戏启动时自动执行
+
+### 外观（PCL 风格）
+
+- 主题模式：浅色 / 深色 / 跟随系统
+- 自定义主题色
+- 自定义背景图片，支持不透明度与模糊调节
+- 界面动效开关
+- 全部功能免费，无需解锁
+
+---
+
+## 技术栈
+
+| 分类 | 技术 |
+| --- | --- |
+| 桌面框架 | Electron 33 |
+| 构建工具 | Vite 6 + vite-plugin-electron |
+| 界面 | React 18 + TypeScript 5.7 |
+| 状态管理 | Zustand 5 |
+| 压缩处理 | adm-zip |
+| 打包 | electron-builder 25（portable） |
+
+---
+
+## 目录结构
+
+```
+plain-launcher/
+├─ electron/                 # 主进程
+│  ├─ main.ts                # 应用入口、窗口与 IPC 注册
+│  ├─ preload.ts             # 预加载脚本，暴露 window.api
+│  ├─ env.ts                 # 便携版数据目录设置
+│  └─ core/
+│     ├─ accounts.ts         # 账号管理
+│     ├─ auth/               # 微软 / Authlib 登录
+│     │  ├─ microsoft.ts
+│     │  ├─ msWebLogin.ts
+│     │  └─ authlib.ts
+│     ├─ config.ts           # 配置读写
+│     ├─ versions.ts         # 版本列表、安装、删除
+│     ├─ download.ts         # 带进度的下载器
+│     ├─ loaders.ts          # Fabric / Forge / NeoForge 安装
+│     ├─ launch.ts           # 启动参数与进程管理
+│     ├─ java.ts             # Java 检测与版本匹配
+│     ├─ rules.ts            # 版本规则与依赖库解析
+│     ├─ mods.ts             # 模组文件解析
+│     ├─ modrinth.ts         # Modrinth API
+│     ├─ curseforge.ts       # CurseForge API
+│     ├─ modpack.ts          # 整合包导入
+│     ├─ skin.ts             # 皮肤与头像
+│     ├─ memory.ts           # 内存优化
+│     ├─ gameWindow.ts       # 游戏窗口状态
+│     ├─ http.ts             # 网络请求
+│     ├─ log.ts              # 日志
+│     └─ paths.ts            # 路径工具
+├─ src/                      # 渲染进程
+│  ├─ pages/                 # 首页 / 版本 / 模组 / 资源 / 设置 / 日志
+│  ├─ components/            # 标题栏、侧边栏、账号弹窗、头像等
+│  ├─ store/useStore.ts      # Zustand 状态
+│  ├─ shared/                # 类型定义、IPC 封装、默认配置
+│  ├─ utils/format.ts        # 格式化工具
+│  └─ styles/                # 全局样式
+├─ build/                    # 应用图标
+├─ index.html
+├─ package.json
+├─ tsconfig.json
+└─ vite.config.ts
+```
+
+---
+
+## 开发
+
+环境要求：Node.js 18+、Windows。
+
+```bash
+npm install
+npm run dev
+```
+
+`npm run dev` 会同时启动 Vite 开发服务器与 Electron 主进程，修改渲染层代码支持热更新。
+
+仅做类型检查：
+
+```bash
+npx tsc --noEmit
+```
+
+生产构建（生成 `dist/` 与 `dist-electron/`）：
+
+```bash
+npm run build
+```
+
+---
+
+## 打包
+
+项目只输出便携版：
+
+```bash
+npm run dist
+```
+
+产物路径：`release/HyperZoLauncher 1.0.0 便携版.exe`
+
+如果 electron-builder 下载二进制文件较慢，可以先设置镜像与缓存目录再执行打包：
+
+```powershell
+$env:ELECTRON_BUILDER_CACHE = "$PWD\.eb-cache"
+$env:ELECTRON_BUILDER_BINARIES_MIRROR = "https://npmmirror.com/mirrors/electron-builder-binaries/"
+$env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
+node node_modules\electron-builder\cli.js --win portable --publish never
+```
+
+---
+
+## 数据目录
+
+便携版检测到 `PORTABLE_EXECUTABLE_DIR` 后，会把用户数据目录指向 exe 同级的 `HyperZoLauncher-Data`：
+
+```
+HyperZoLauncher 1.0.0 便携版.exe
+HyperZoLauncher-Data/
+├─ config.json          # 启动器配置
+├─ accounts.json        # 账号信息
+├─ logs/                # 运行日志
+└─ ...
+```
+
+游戏文件默认存放于启动器数据目录下的 `.minecraft`，可在设置中自定义游戏目录。
+
+---
+
+## 配置说明
+
+### 微软正版登录
+
+启动器内置了一个 Azure 应用（客户端）ID，开箱即可登录。若要使用自己的应用：
+
+1. 在 [Azure 门户](https://portal.azure.com/) 注册应用，账户类型选择支持个人 Microsoft 账号
+2. 平台选择「移动和桌面应用程序」，启用公共客户端流
+3. 重定向 URI 填写 `http://localhost`（启动器回调使用动态端口，无需填写端口与路径）
+4. 将「应用程序(客户端) ID」填入设置页的微软登录配置
+
+若登录失败，界面会提示具体的 AADSTS 错误码及中文说明。
+
+### CurseForge
+
+CurseForge 的搜索与下载接口需要 API Key。获取方式：
+
+1. 访问 [CurseForge 开发者控制台](https://console.curseforge.com/) 申请 API Key
+2. 在设置页填入 Key 并保存，程序会校验有效性
+3. 未填写 Key 时会尝试公共镜像回退，可用性可能受限
+
+### 下载源
+
+原版游戏下载支持「官方源」与「BMCLAPI 镜像」，默认使用 BMCLAPI，国内网络更稳定。
+
+---
+
+## 已知限制
+
+- Quilt 加载器尚未适配安装流程
+- CurseForge 整合包仅实现基础解压与 `manifest.json` 解析，复杂覆盖文件可能不完整
+- 未签名可执行文件，部分杀毒软件可能误报，添加信任即可
+- 仅提供 Windows 便携版，未构建安装包与其它平台版本
+
+---
+
+## 免责声明
+
+本项目仅用于学习与技术交流，与 Mojang Studios、Microsoft、CurseForge、Modrinth 均无关联。
+游戏本体、模组、材质、光影等资源版权归各自作者所有，请勿将本工具用于任何商业用途。
