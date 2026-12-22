@@ -3,7 +3,7 @@
 一个 PCL 风格的 Minecraft 启动器，基于 Electron + React + TypeScript 构建。
 支持原版与主流模组加载器安装、正版 / 离线 / 外置登录、Modrinth 与 CurseForge 资源下载、整合包导入以及实时下载与启动进度显示。
 
-- 最新版本：1.0.5
+- 版本：1.0.8
 - 平台：Windows（仅提供便携版）
 - 数据独立：便携版所有配置、账号、游戏文件都与 exe 放在同一目录，复制整个文件夹即可迁移
 
@@ -16,7 +16,7 @@
 - 离线登录：自定义玩家名
 - 微软正版登录：网页 OAuth2 + PKCE 授权，支持设备码作为备用方式
 - Authlib 外置登录：兼容 LittleSkin 等 Yggdrasil 服务端
-- 皮肤：微软账号自动拉取正版皮肤；离线账号支持上传本地图片作为头像
+- 皮肤：微软账号自动拉取正版皮肤；离线账号上传 PNG 皮肤后，启动时通过本地皮肤服务 + authlib-injector 注入，游戏内同样生效
 - 头像显示为皮肤头部的正面形象，而非完整贴图
 
 ### 版本管理
@@ -48,7 +48,7 @@
 - 模组搜索支持模糊字符比对：连续字符、非连续顺序字符与少量拼写错误均可匹配；平台无结果时自动扩大关键词召回后再筛选
 - 中文搜索会先从 MC 百科索引查找对应 Modrinth / CurseForge slug，再转换为英文关键词查询
 - 基于依赖关系自动下载前置模组
-- 下载模组时自动在已安装版本中匹配适配的游戏版本与加载器，安装前确认要写入的 `mods` 文件夹
+- 模组下载时列出全部已安装版本，由用户手动选择要写入的 `mods` 文件夹，不再自动匹配
 - 游戏版本筛选采用「大版本 → 小版本」二级下拉，选择大版本后小版本列表自动更新
 - 整合包导入：
   - `.mrpack`（Modrinth）
@@ -59,7 +59,7 @@
 
 - 新增独立「联机」页面，绑定樱花穿透访问密钥后即可读取账号与隧道列表
 - 使用官方 `api.natfrp.com/v4` 接口，展示隧道节点、本地映射、在线状态和远程连接地址，一键复制地址
-- 首次启动隧道时自动从官方接口下载当前 Windows 平台的 frpc，并校验文件大小与哈希
+- 首次启动隧道时自动从官方接口下载当前 Windows 平台的 frpc 到启动器目录下的 `tools\sakura`（启动器启动时会自动创建 `tools` 文件夹），并校验文件大小与哈希
 - 可直接启动 / 停止本地隧道；访问密钥不会写入日志，退出启动器或更换账号时自动关闭相关进程
 
 ### 模组管理
@@ -87,7 +87,7 @@
 - 自定义主题色
 - 自定义背景图片，支持不透明度与模糊调节
 - 界面动效开关：统一页面、弹窗、列表、Toast 与下载浮窗的分段过渡帧，并支持系统「减少动态效果」
-- 全部功能免费，无需解锁
+- 背景图模式下控件保留足够底色，保证卡片与输入框内文字清晰
 
 ---
 
@@ -130,6 +130,7 @@ plain-launcher/
 │     ├─ curseforge.ts       # CurseForge API
 │     ├─ modpack.ts          # 整合包导入
 │     ├─ skin.ts             # 皮肤与头像
+│     ├─ skinServer.ts       # 离线皮肤本地 Yggdrasil 服务
 │     ├─ memory.ts           # 内存优化
 │     ├─ gameWindow.ts       # 游戏窗口状态
 │     ├─ http.ts             # 网络请求
@@ -184,7 +185,7 @@ npm run build
 npm run dist
 ```
 
-产物路径：`release/HyperZoLauncher 1.0.5.exe`
+产物路径：`release/HyperZoLauncher 1.0.8.exe`
 
 如果 electron-builder 下载二进制文件较慢，可以先设置镜像与缓存目录再执行打包：
 
@@ -202,7 +203,7 @@ node node_modules\electron-builder\cli.js --win portable --publish never
 便携版检测到 `PORTABLE_EXECUTABLE_DIR` 后，会把用户数据目录指向 exe 同级的 `HyperZoLauncher-Data`：
 
 ```
-HyperZoLauncher 1.0.5.exe
+HyperZoLauncher 1.0.8.exe
 HyperZoLauncher-Data/
 ├─ config.json          # 启动器配置
 ├─ accounts.json        # 账号信息
@@ -210,7 +211,7 @@ HyperZoLauncher-Data/
 └─ ...
 ```
 
-游戏文件默认存放于启动器数据目录下的 `.minecraft`，可在设置中自定义游戏目录。
+游戏文件默认存放于启动器所在目录下的 `.minecraft`：启动时自动检测，已存在则直接沿用，不存在则自动创建；若该目录不可写（例如放在受保护的系统目录），会自动退回系统用户目录下的 `.minecraft`。可在设置中自定义游戏目录。
 
 ---
 
@@ -245,8 +246,9 @@ CurseForge 的搜索与下载接口需要 API Key。获取方式：
 
 - 有新版本时显示版本号与发布说明，可一键下载安装
 - GitHub 直连失败或超时后自动切换 `gh-proxy.com` 镜像，更新检查与更新包下载均支持回退，不关闭 HTTPS 证书校验
-- 便携版无法在运行时覆盖自身 exe，安装时由临时 PowerShell 脚本等待启动器退出后替换文件并重新启动
-- 发布时请把便携版产物（`HyperZoLauncher x.y.z.exe`）上传为 Release 附件，标签使用版本号（如 `1.0.5`、`v1.0.5` 或 `HyperZoLancher-v1.0.5`）
+- 便携版无法在运行时覆盖自身 exe，安装时由 PowerShell 脚本等待启动器退出后替换文件并重新启动
+- 更新包与更新脚本默认存放于启动器所在目录下的 `update` 文件夹（该目录不可写时退回系统临时目录），替换成功后自动删除更新包
+- 发布时请把便携版产物（`HyperZoLauncher x.y.z.exe`）上传为 Release 附件，标签使用版本号（如 `1.0.8`、`v1.0.8` 或 `HyperZoLancher-v1.0.8`）
 
 ---
 

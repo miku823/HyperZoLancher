@@ -2,8 +2,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { app } from 'electron'
-import { ensureDir } from './paths'
+import { ensureDir, launcherRootDir } from './paths'
 import { downloadFile } from './download'
+import { netFetch } from './http'
 import { log } from './log'
 import { LAUNCHER_UPDATE_REPO } from '../../src/shared/defaults'
 import type { DownloadProgress, LauncherUpdate } from '../../src/shared/types'
@@ -16,8 +17,19 @@ const GITHUB_MIRROR = 'https://gh-proxy.com/'
 /** 上次检查更新时成功的通道，下载更新包时优先复用 */
 let preferredGithubMirror = ''
 
-/** 直连优先；直连失败后自动尝试镜像。已成功过镜像时优先使用镜像 */
-function githubRequestUrls(url: string): string[] {
+/**
+ * 更新包与更新脚本的默认存放目录：启动器所在目录下的 update。
+ * 该目录不可写时退回系统临时目录，保证受保护安装位置也能更新。
+ */
+function updateDir(): string {
+  try {
+    return ensureDir(path.join(launcherRootDir(), 'update'))
+  } catch {
+    return ensureDir(path.join(app.getPath('temp'), 'hyperzo-update'))
+  }
+}
+
+/** 直连优先；直连失败后自动尝试镜像。已成功过镜像时优先使用镜像 */function githubRequestUrls(url: string): string[] {
   if (!/^https:\/\/(?:api\.)?github\.com\//i.test(url)) return [url]
   const mirrorUrl = `${GITHUB_MIRROR}${url}`
   return preferredGithubMirror ? [mirrorUrl, url] : [url, mirrorUrl]
@@ -28,7 +40,7 @@ async function fetchGithubJson<T>(url: string, timeoutMs: number): Promise<{ sta
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const res = await fetch(url, {
+    const res = await netFetch(url, {
       headers: { 'User-Agent': UA, Accept: 'application/vnd.github+json' },
       signal: controller.signal,
     })
@@ -134,7 +146,7 @@ export async function checkLauncherUpdate(): Promise<UpdateCheckResult> {
     }
   }
   const rawVersion = String(data.tag_name || data.name || '').trim()
-  // 兼容 1.0.5、v1.0.5、HyperZoLancher-v1.0.5 等 Release 标签
+  // 兼容 1.0.8、v1.0.8、HyperZoLancher-v1.0.8 等 Release 标签
   const version = rawVersion.match(/\d+(?:\.\d+)+/)?.[0] || rawVersion.replace(/^v/i, '')
   if (!version) return { ok: false, message: '发布信息中没有可识别的版本号' }
   if (compareVersion(version, current) <= 0) {
@@ -156,7 +168,7 @@ export async function checkLauncherUpdate(): Promise<UpdateCheckResult> {
   return { ok: true, message: `发现新版本 ${version}`, update }
 }
 
-/** 下载更新包到临时目录，返回本地路径 */
+/** 下载更新包到启动器目录下的 update 文件夹，返回本地路径 */
 export async function downloadUpdate(
   assetUrl: string,
   assetName: string | undefined,
@@ -164,7 +176,7 @@ export async function downloadUpdate(
   signal?: AbortSignal,
 ): Promise<string> {
   if (!/^https?:\/\//i.test(assetUrl)) throw new Error('更新包下载地址无效')
-  const dir = ensureDir(path.join(app.getPath('temp'), 'hyperzo-update'))
+  const dir = updateDir()
   const safeName = (assetName || 'HyperZoLauncher-update.exe').replace(/[\\/:*?"<>|]/g, '_')
   const dest = path.join(dir, safeName)
   const requestUrls = githubRequestUrls(assetUrl)
@@ -235,12 +247,16 @@ export function applyPortableUpdate(newExe: string): void {
     `  Start-Sleep -Milliseconds 500`,
     `}`,
     `Start-Sleep -Milliseconds 400`,
-    `Copy-Item -LiteralPath ${psQuote(newExe)} -Destination ${psQuote(target)} -Force`,
+    `try {`,
+    `  Copy-Item -LiteralPath ${psQuote(newExe)} -Destination ${psQuote(target)} -Force -ErrorAction Stop`,
+    `  Remove-Item -LiteralPath ${psQuote(newExe)} -Force -ErrorAction SilentlyContinue`,
+    `} catch {`,
+    `}`,
     `Start-Process -FilePath ${psQuote(target)}`,
     `Remove-Item -LiteralPath $PSCommandPath -Force`,
   ].join('\r\n')
 
-  const scriptPath = path.join(app.getPath('temp'), 'hyperzo-update.ps1')
+  const scriptPath = path.join(updateDir(), 'hyperzo-update.ps1')
   // PowerShell 5 需要 BOM 才能正确识别 UTF-8 中文路径
   fs.writeFileSync(scriptPath, '\ufeff' + script, 'utf8')
   log('info', `启动更新脚本替换启动器：${target}`)

@@ -25,6 +25,10 @@ export interface LaunchAccount {
   authlibUrl?: string
   /** authlib-injector.jar 本地路径 */
   authlibJar?: string
+  /** 离线皮肤本地服务地址，存在时注入 authlib-injector 读取本机皮肤 */
+  skinServerUrl?: string
+  /** 用于离线皮肤注入的 authlib-injector.jar 路径 */
+  skinJar?: string
 }
 
 export interface LaunchOptions {
@@ -160,6 +164,13 @@ export function buildLaunchCommand(
   // 外置登录：注入 authlib-injector
   if (account.authlibUrl && account.authlibJar && fs.existsSync(account.authlibJar)) {
     javaArgs.push(`-javaagent:${account.authlibJar}=${account.authlibUrl}`)
+  }
+
+  // 离线皮肤：注入本地皮肤服务，让游戏读取本机保存的皮肤
+  if (account.skinServerUrl && account.skinJar && fs.existsSync(account.skinJar)) {
+    javaArgs.push(`-javaagent:${account.skinJar}=${account.skinServerUrl}`)
+    javaArgs.push('-Dauthlibinjector.side=client')
+    javaArgs.push('-Dauthlibinjector.noShowServerName')
   }
 
   let jvmFromJson: string[] = []

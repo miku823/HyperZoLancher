@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Icon } from '../components/icons'
+import { Mask } from '../components/Mask'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL, LOADER_SHORT, TYPE_LABEL, formatDate, downloadPercent, downloadDetail, formatBytes } from '../utils/format'
 import type {
@@ -305,7 +306,7 @@ function VersionSettingsModal({ version, onClose }: { version: LocalVersion; onC
   }
 
   return (
-    <div className="mask" onClick={onClose}>
+    <Mask onClose={onClose}>
       <div className="modal" style={{ maxWidth: 620 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <Icon name="settings" size={17} />
@@ -464,7 +465,7 @@ function VersionSettingsModal({ version, onClose }: { version: LocalVersion; onC
           </button>
         </div>
       </div>
-    </div>
+    </Mask>
   )
 }
 
@@ -937,7 +938,7 @@ function InstallModal({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <div className="mask" onClick={onClose}>
+    <Mask onClose={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 660 }}>
         <div className="modal-head">
           <Icon name="download" size={17} />
@@ -1213,11 +1214,9 @@ function InstallModal({ onClose }: { onClose: () => void }) {
         </div>
 
         {rename && (
-          <div
-            className="mask"
-            style={{ zIndex: 320 }}
-            onClick={(e) => {
-              e.stopPropagation()
+          <Mask
+            style={{ zIndex: 600 }}
+            onClose={() => {
               if (!installing) setRename(null)
             }}
           >
@@ -1281,9 +1280,9 @@ function InstallModal({ onClose }: { onClose: () => void }) {
                 </div>
               </div>
             </div>
-          </div>
+          </Mask>
         )}
       </div>
-    </div>
+    </Mask>
   )
 }

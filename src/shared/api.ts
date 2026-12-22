@@ -20,6 +20,9 @@ import type {
   ResourceVersion,
   ResourceType,
   SakuraStatus,
+  SaveEntry,
+  SaveBackup,
+  CrashReport,
 } from './types'
 
 export type Source = 'official' | 'bmclapi'
@@ -73,6 +76,8 @@ export interface LauncherApi {
     openExternal(url: string): Promise<void>
     /** 立即执行一次内存优化 */
     optimizeMemory(): Promise<MemoryOptimizeResult>
+    /** 测速并返回更快的下载源 */
+    testSource(): Promise<{ source: Source; officialMs: number; bmclapiMs: number }>
   }
   appearance: {
     /** 选择并复制背景图片，返回新路径与预览图 */
@@ -138,6 +143,35 @@ export interface LauncherApi {
   java: {
     detect(custom?: string, deep?: boolean): Promise<JavaInfo[]>
     probe(path: string): Promise<JavaInfo | null>
+    /** 下载并解压指定大版本的 JDK，返回其 java 路径 */
+    download(major: number): Promise<{ ok: boolean; message: string; path?: string }>
+  }
+  saves: {
+    list(gameDir?: string, versionId?: string): Promise<SaveEntry[]>
+    backup(
+      saveId: string,
+      gameDir?: string,
+      versionId?: string,
+    ): Promise<{ ok: boolean; message: string; file?: string }>
+    backups(): Promise<SaveBackup[]>
+    restore(
+      file: string,
+      gameDir?: string,
+      versionId?: string,
+    ): Promise<{ ok: boolean; message: string }>
+    removeBackup(file: string): Promise<boolean>
+    openDir(kind: 'game' | 'backup'): Promise<void>
+  }
+  crash: {
+    /** 诊断最近一次启动（或指定版本）的异常退出 */
+    diagnose(gameDir?: string, versionId?: string): Promise<CrashReport | null>
+    /** 导出诊断包（启动器日志 + 游戏日志 + 崩溃报告 + 系统信息） */
+    exportBundle(
+      report: CrashReport,
+      gameDir?: string,
+    ): Promise<{ ok: boolean; message: string; file?: string }>
+    /** 游戏异常退出后自动推送的诊断结果 */
+    onCrashReport(cb: (report: CrashReport) => void): () => void
   }
   resources: {
     search(args: ResourceSearchArgs): Promise<ResourceSearchResult>

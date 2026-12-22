@@ -35,4 +35,7 @@ export const DEFAULT_CONFIG: LauncherConfig = {
   curseforgeApiKey: '',
   sakuraToken: '',
   versionSettings: {},
+  proxyMode: 'system',
+  proxyUrl: '',
+  javaDeepPaths: [],
 }

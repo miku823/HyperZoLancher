@@ -11,6 +11,7 @@ const api: LauncherApi = {
     info: () => ipcRenderer.invoke('system:info'),
     openExternal: (url: string) => ipcRenderer.invoke('system:openExternal', url),
     optimizeMemory: () => ipcRenderer.invoke('system:optimizeMemory'),
+    testSource: () => ipcRenderer.invoke('system:testSource'),
   },
   appearance: {
     pickBackground: () => ipcRenderer.invoke('appearance:pickBackground'),
@@ -52,6 +53,26 @@ const api: LauncherApi = {
   java: {
     detect: (custom, deep) => ipcRenderer.invoke('java:detect', custom, deep),
     probe: (p) => ipcRenderer.invoke('java:probe', p),
+    download: (major: number) => ipcRenderer.invoke('java:download', major),
+  },
+  saves: {
+    list: (gameDir, versionId) => ipcRenderer.invoke('saves:list', gameDir, versionId),
+    backup: (saveId, gameDir, versionId) =>
+      ipcRenderer.invoke('saves:backup', saveId, gameDir, versionId),
+    backups: () => ipcRenderer.invoke('saves:backups'),
+    restore: (file, gameDir, versionId) =>
+      ipcRenderer.invoke('saves:restore', file, gameDir, versionId),
+    removeBackup: (file) => ipcRenderer.invoke('saves:removeBackup', file),
+    openDir: (kind) => ipcRenderer.invoke('saves:openDir', kind),
+  },
+  crash: {
+    diagnose: (gameDir, versionId) => ipcRenderer.invoke('crash:diagnose', gameDir, versionId),
+    exportBundle: (report, gameDir) => ipcRenderer.invoke('crash:export', report, gameDir),
+    onCrashReport: (cb) => {
+      const handler = (_e: unknown, report: Parameters<typeof cb>[0]) => cb(report)
+      ipcRenderer.on('launcher:crashReport', handler)
+      return () => ipcRenderer.removeListener('launcher:crashReport', handler)
+    },
   },
   resources: {
     search: (args) => ipcRenderer.invoke('resources:search', args),

@@ -103,7 +103,15 @@ export interface LauncherConfig {
   sakuraToken: string
   /** 各版本的独立设置，key 为版本 ID */
   versionSettings: Record<string, VersionSettings>
+  /** 网络代理模式：跟随系统 / 自定义 / 直连 */
+  proxyMode: ProxyMode
+  /** 自定义代理地址，例如 http://127.0.0.1:7890 */
+  proxyUrl: string
+  /** 深度扫描记录到的 Java 路径，下次启动直接复用，无需再次全盘扫描 */
+  javaDeepPaths: string[]
 }
+
+export type ProxyMode = 'system' | 'custom' | 'off'
 
 export type AccountType = 'offline' | 'microsoft' | 'authlib'
 
@@ -243,7 +251,7 @@ export interface SystemInfo {
   arch: string
   cpu: string
   gameDir: string
-  /** 启动器自身版本号，例如 1.0.5 */
+  /** 启动器自身版本号，例如 1.0.8 */
   appVersion: string
 }
 
@@ -363,4 +371,51 @@ export interface ModpackImportResult {
   /** 整合包依赖的加载器信息，便于界面展示 */
   loader?: string
   mcVersion?: string
+}
+
+/** 单个存档（世界） */
+export interface SaveEntry {
+  /** 存档文件夹名，作为唯一标识 */
+  id: string
+  /** 世界显示名称，读不到时回退为文件夹名 */
+  name: string
+  path: string
+  /** 总字节数 */
+  size: number
+  /** 最近修改时间戳 */
+  lastPlayed: number
+  /** 存档最近一次保存时的游戏版本 */
+  versionName?: string
+}
+
+/** 存档备份文件 */
+export interface SaveBackup {
+  /** 备份文件绝对路径 */
+  file: string
+  /** 备份对应的存档名 */
+  name: string
+  size: number
+  time: number
+}
+
+/** 崩溃诊断结论 */
+export interface CrashFinding {
+  level: 'error' | 'warn' | 'info'
+  title: string
+  detail: string
+  suggestion: string
+}
+
+/** 一次异常退出的诊断结果 */
+export interface CrashReport {
+  time: number
+  exitCode: number | null
+  versionId: string
+  findings: CrashFinding[]
+  /** 游戏日志尾部内容 */
+  logTail: string
+  /** 崩溃报告文件（若能找到） */
+  crashFile?: string
+  /** 游戏日志文件路径 */
+  logFile?: string
 }

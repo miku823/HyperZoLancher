@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import type { JavaInfo } from '../../src/shared/types'
+import { launcherRootDir } from './paths'
 
 const IS_WIN = process.platform === 'win32'
 const JAVA_BIN = IS_WIN ? 'java.exe' : 'java'
@@ -103,6 +104,12 @@ function candidateRoots(): string[] {
     roots.push(path.join(home, 'Desktop'))
   }
   if (process.env['JAVA_HOME']) roots.push(process.env['JAVA_HOME'])
+  // 启动器自己下载的 Java 运行时
+  try {
+    roots.push(path.join(launcherRootDir(), 'java'))
+  } catch {
+    /* 取不到启动器目录时忽略 */
+  }
   return roots
 }
 
@@ -267,8 +274,13 @@ function normalizeKey(p: string): string {
  * 检测系统中所有可用的 Java。
  * @param customPath 用户手动指定的 java.exe 或 JDK 根目录
  * @param deep 是否进行全盘深度扫描（较慢，用于发现便携版）
+ * @param cachedPaths 上次深度扫描记录到的路径，文件仍存在时直接纳入检测
  */
-export async function detectJava(customPath?: string, deep = false): Promise<JavaInfo[]> {
+export async function detectJava(
+  customPath?: string,
+  deep = false,
+  cachedPaths: string[] = [],
+): Promise<JavaInfo[]> {
   const paths = new Set<string>()
 
   const add = (p: string) => {
@@ -278,6 +290,10 @@ export async function detectJava(customPath?: string, deep = false): Promise<Jav
   }
 
   if (customPath && customPath.trim()) add(customPath.trim())
+  // 上次深度扫描找到的 Java：只校验文件是否还在，避免每次启动都全盘扫描
+  for (const p of cachedPaths) {
+    if (p && fs.existsSync(p)) paths.add(p)
+  }
   if (process.env.JAVA_HOME) add(process.env.JAVA_HOME)
 
   for (const root of candidateRoots()) {

@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { ensureDir } from './paths'
 import { downloadFile } from './download'
+import { netFetch } from './http'
 import type {
   DownloadProgress,
   ResourceFile,
@@ -14,7 +15,7 @@ const UA = 'HyperZoLauncher/1.0.0 (Minecraft Launcher; local desktop app)'
 const API = 'https://api.modrinth.com/v2'
 
 async function api<T>(url: string): Promise<T> {
-  const res = await fetch(url, {
+  const res = await netFetch(url, {
     headers: { 'User-Agent': UA, Accept: 'application/json' },
   })
   if (!res.ok) {

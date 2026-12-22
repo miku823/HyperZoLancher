@@ -20,6 +20,7 @@ import {
 } from './versions'
 import { checkRules } from './rules'
 import { log } from './log'
+import { netFetch } from './http'
 import { CancelledError, throwIfCancelled } from './cancel'
 import type {
   DownloadProgress,
@@ -56,7 +57,7 @@ export async function fetchJson<T>(url: string, retries = 3, signal?: AbortSigna
   for (let i = 0; i <= retries; i++) {
     throwIfCancelled(signal)
     try {
-      const res = await fetch(url, { headers: { 'User-Agent': UA }, signal })
+      const res = await netFetch(url, { headers: { 'User-Agent': UA }, signal })
       if (!res.ok) throw new Error(`HTTP ${res.status} - ${url}`)
       return (await res.json()) as T
     } catch (err) {
@@ -73,7 +74,7 @@ export async function fetchText(url: string, retries = 3, signal?: AbortSignal):
   for (let i = 0; i <= retries; i++) {
     throwIfCancelled(signal)
     try {
-      const res = await fetch(url, { headers: { 'User-Agent': UA }, signal })
+      const res = await netFetch(url, { headers: { 'User-Agent': UA }, signal })
       if (!res.ok) throw new Error(`HTTP ${res.status} - ${url}`)
       return await res.text()
     } catch (err) {
@@ -104,7 +105,7 @@ export async function downloadFile(
     const onAbort = () => controller.abort()
     signal?.addEventListener('abort', onAbort)
     try {
-      const res = await fetch(url, {
+      const res = await netFetch(url, {
         headers: { 'User-Agent': UA, ...(extraHeaders || {}) },
         signal: controller.signal,
       })

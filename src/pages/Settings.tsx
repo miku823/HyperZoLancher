@@ -82,6 +82,9 @@ export function Settings() {
       : null,
   )
   const [accountOpen, setAccountOpen] = useState(false)
+  const [proxyDraft, setProxyDraft] = useState(config.proxyUrl)
+  const [sourceTesting, setSourceTesting] = useState(false)
+  const [javaDownloading, setJavaDownloading] = useState(false)
 
   // 启动器更新
   const [updateChecking, setUpdateChecking] = useState(false)
@@ -92,10 +95,13 @@ export function Settings() {
   const accounts = useStore((s) => s.accounts)
   const currentAccountId = useStore((s) => s.currentAccountId)
   const account = accounts.find((a) => a.id === currentAccountId) || null
+  /** 当前所选版本要求的 Java 大版本 */
+  const requiredJava = versions.find((v) => v.id === config.selectedVersion)?.javaVersion || 17
 
   useEffect(() => setNameDraft(config.playerName), [config.playerName])
   useEffect(() => setDirDraft(config.gameDir), [config.gameDir])
   useEffect(() => setJvmDraft(config.jvmArgs), [config.jvmArgs])
+  useEffect(() => setProxyDraft(config.proxyUrl), [config.proxyUrl])
   useEffect(() => setWidthDraft(String(config.gameWidth)), [config.gameWidth])
   useEffect(() => setHeightDraft(String(config.gameHeight)), [config.gameHeight])
   useEffect(() => setCfKeyDraft(config.curseforgeApiKey), [config.curseforgeApiKey])
@@ -145,6 +151,43 @@ export function Settings() {
     await saveConfig({ javaPath: p })
     await refreshJava(p)
     toast('Java 路径已更新', 'success')
+  }
+
+  /** 下载并安装当前版本需要的 Java */
+  async function downloadJava() {
+    setJavaDownloading(true)
+    try {
+      const res = await window.api.java.download(requiredJava)
+      toast(res.message, res.ok ? 'success' : 'error')
+      if (res.ok) {
+        await refreshJava()
+        if (res.path) await saveConfig({ javaPath: res.path })
+      }
+    } catch (err) {
+      toast(`Java 下载失败：${(err as Error).message}`, 'error')
+    } finally {
+      setJavaDownloading(false)
+    }
+  }
+
+  /** 测速后自动选择更快的下载源 */
+  async function testDownloadSource() {
+    setSourceTesting(true)
+    try {
+      const res = await window.api.system.testSource()
+      const text = (ms: number) => (ms >= 999999 ? '超时' : `${ms} ms`)
+      await saveConfig({ downloadSource: res.source })
+      toast(
+        `已选用${res.source === 'bmclapi' ? ' BMCLAPI 镜像' : ' Mojang 官方源'}（官方源 ${text(
+          res.officialMs,
+        )} / 镜像 ${text(res.bmclapiMs)}）`,
+        'success',
+      )
+    } catch (err) {
+      toast(`测速失败：${(err as Error).message}`, 'error')
+    } finally {
+      setSourceTesting(false)
+    }
   }
 
   /** 校验 CurseForge API Key，通过后写入配置 */
@@ -393,9 +436,7 @@ export function Settings() {
             <Field label="界面动效">
               <Switch on={config.animations} onChange={(v) => saveConfig({ animations: v })} />
             </Field>
-            <div className="field-desc">
-              所有外观选项全部免费开放，无需付费解锁；修改后立即生效。
-            </div>
+            <div className="field-desc">修改后立即生效。</div>
           </Section>
 
           <Section title="游戏设置" icon="cube">
@@ -418,7 +459,7 @@ export function Settings() {
               <input
                 className="input"
                 value={dirDraft}
-                placeholder="留空使用默认 .minecraft"
+                placeholder="留空使用启动器目录下的 .minecraft"
                 onChange={(e) => setDirDraft(e.target.value)}
                 onBlur={() => saveConfig({ gameDir: dirDraft.trim() })}
               />
@@ -544,7 +585,7 @@ export function Settings() {
               </button>
               <button
                 className="btn sm"
-                title="扫描所有磁盘，查找便携版 / 绿色版 JDK"
+                title="扫描所有磁盘，查找便携版 / 绿色版 JDK；扫描结果会被记住，下次启动无需再扫描"
                 disabled={javaScanning}
                 onClick={() => refreshJava(undefined, true)}
               >
@@ -585,8 +626,23 @@ export function Settings() {
                 ? '正在扫描系统中的 Java…（深度扫描会遍历所有磁盘，耗时较长）'
                 : javas.length === 0
                   ? '未检测到 Java，请手动指定 java.exe 路径，或点击「深度扫描」查找便携版 JDK。'
-                  : `已检测到 ${javas.length} 个 Java 运行时，最高 Java ${javas[0].major}。点击列表中的项目即可指定使用。`}
+                  : `已检测到 ${javas.length} 个 Java 运行时，最高 Java ${javas[0].major}。点击列表中的项目即可指定使用。深度扫描结果会被记住，下次启动无需再次扫描全盘。`}
             </div>
+            <Field label="一键安装 Java">
+              <button className="btn sm" disabled={javaDownloading} onClick={() => void downloadJava()}>
+                <Icon
+                  name={javaDownloading ? 'refresh' : 'java'}
+                  size={13}
+                  className={javaDownloading ? 'spin' : undefined}
+                />
+                {javaDownloading ? '正在下载…' : `下载 Java ${requiredJava}`}
+              </button>
+              <span className="field-desc" style={{ maxWidth: 320, marginTop: 0 }}>
+                {activeVersion
+                  ? `「${activeVersion.id}」需要 Java ${requiredJava}，缺失时可自动下载到启动器目录的 java 文件夹。`
+                  : `下载 Temurin JDK 到启动器目录的 java 文件夹，安装后自动设为默认 Java。`}
+              </span>
+            </Field>
             <Field label="JVM 参数">
               <textarea
                 className="input"
@@ -612,6 +668,50 @@ export function Settings() {
             </Field>
             <div className="field-desc">
               镜像源速度更快，适合国内网络环境；若镜像不可用可切换为官方源。
+            </div>
+            <Field label="下载源测速">
+              <button
+                className="btn sm"
+                disabled={sourceTesting}
+                onClick={() => void testDownloadSource()}
+              >
+                <Icon name="refresh" size={13} className={sourceTesting ? 'spin' : undefined} />
+                {sourceTesting ? '测速中…' : '测速并选择最快'}
+              </button>
+            </Field>
+            <Field label="网络代理">
+              <select
+                className="input"
+                value={config.proxyMode}
+                onChange={(e) => saveConfig({ proxyMode: e.target.value as 'system' | 'custom' | 'off' })}
+              >
+                <option value="system">跟随系统代理（推荐）</option>
+                <option value="custom">自定义代理</option>
+                <option value="off">不使用代理（直连）</option>
+              </select>
+              {config.proxyMode === 'custom' && (
+                <>
+                  <input
+                    className="input"
+                    value={proxyDraft}
+                    placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7891"
+                    onChange={(e) => setProxyDraft(e.target.value)}
+                    onBlur={() => saveConfig({ proxyUrl: proxyDraft.trim() })}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void saveConfig({ proxyUrl: proxyDraft.trim() })
+                    }}
+                  />
+                  <button
+                    className="btn sm"
+                    onClick={() => void saveConfig({ proxyUrl: proxyDraft.trim() })}
+                  >
+                    保存
+                  </button>
+                </>
+              )}
+            </Field>
+            <div className="field-desc">
+              代理同时作用于版本下载、模组下载、资源搜索与启动器更新，修改后立即生效。
             </div>
             <Field label="CurseForge API Key">
               <input
@@ -712,7 +812,7 @@ export function Settings() {
             <div className="settings-about-grid">
               <div className="settings-about-item">
                 <span>启动器版本</span>
-                <b>HyperZoLauncher {system?.appVersion || '1.0.5'}</b>
+                <b>HyperZoLauncher {system?.appVersion || '1.0.8'}</b>
               </div>
               <div className="settings-about-item">
                 <span>运行环境</span>

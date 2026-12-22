@@ -3,6 +3,7 @@ import { DEFAULT_CONFIG } from '../shared/defaults'
 import type { AccountState } from '../shared/api'
 import type {
   Account,
+  CrashReport,
   DownloadProgress,
   JavaInfo,
   LaunchProgress,
@@ -13,7 +14,15 @@ import type {
   SystemInfo,
 } from '../shared/types'
 
-export type PageKey = 'home' | 'versions' | 'mods' | 'resources' | 'multiplayer' | 'settings' | 'logs'
+export type PageKey =
+  | 'home'
+  | 'versions'
+  | 'mods'
+  | 'resources'
+  | 'saves'
+  | 'multiplayer'
+  | 'settings'
+  | 'logs'
 
 export interface ToastItem {
   id: number
@@ -39,6 +48,8 @@ interface State {
   launchProgress: LaunchProgress | null
   gameRunning: boolean
   javaScanning: boolean
+  /** 最近一次异常退出的诊断结果 */
+  crash: CrashReport | null
   toasts: ToastItem[]
 
   init: () => Promise<void>
@@ -58,6 +69,7 @@ interface State {
   clearLogs: () => void
   setProgress: (p: DownloadProgress | null) => void
   setLaunchProgress: (p: LaunchProgress | null) => void
+  setCrash: (report: CrashReport | null) => void
   launch: () => Promise<void>
   killGame: () => Promise<void>
 }
@@ -84,6 +96,7 @@ export const useStore = create<State>((set, get) => ({
   launchProgress: null,
   gameRunning: false,
   javaScanning: false,
+  crash: null,
   toasts: [],
 
   init: async () => {
@@ -249,6 +262,7 @@ export const useStore = create<State>((set, get) => ({
     }, PROGRESS_DONE_HOLD_MS)
   },
   setLaunchProgress: (launchProgress) => set({ launchProgress }),
+  setCrash: (crash) => set({ crash }),
 
   killGame: async () => {
     try {

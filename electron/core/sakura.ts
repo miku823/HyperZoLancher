@@ -2,15 +2,20 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { APP_DIR, ensureDir } from './paths'
+import { launcherRootDir, ensureDir } from './paths'
 import { loadConfig, saveConfig } from './config'
 import { downloadFile } from './download'
 import { log } from './log'
 import type { DownloadProgress, SakuraStatus, SakuraTunnel } from '../../src/shared/types'
 
 const API_BASE = 'https://api.natfrp.com/v4'
-const TOOL_DIR = path.join(APP_DIR, 'tools', 'sakura')
-const FRPC_PATH = path.join(TOOL_DIR, 'frpc.exe')
+/** 樱花穿透客户端存放目录：启动器所在目录下的 tools/sakura */
+function toolDir(): string {
+  return path.join(launcherRootDir(), 'tools', 'sakura')
+}
+function frpcPath(): string {
+  return path.join(toolDir(), 'frpc.exe')
+}
 
 interface ApiUser {
   name?: string
@@ -64,7 +69,7 @@ async function apiRequest<T>(pathName: string, token?: string): Promise<T> {
 }
 
 function clientReady(): boolean {
-  return fs.existsSync(FRPC_PATH)
+  return fs.existsSync(frpcPath())
 }
 
 function running(id: number): boolean {
@@ -142,7 +147,7 @@ async function ensureFrpc(
   signal?: AbortSignal,
 ): Promise<void> {
   if (clientReady()) return
-  ensureDir(TOOL_DIR)
+  ensureDir(toolDir())
   const info = await apiRequest<{
     frpc?: { archs?: Record<string, ClientDownload> }
   }>('/system/clients?download=true')
@@ -151,7 +156,7 @@ async function ensureFrpc(
   const download = info.frpc?.archs?.[arch]
   if (!download?.url) throw new Error(`官方客户端列表中没有 ${arch} 版本`)
 
-  const tempPath = `${FRPC_PATH}.download`
+  const tempPath = `${frpcPath()}.download`
   try {
     await downloadFile(
       download.url,
@@ -182,7 +187,7 @@ async function ensureFrpc(
       const actual = crypto.createHash(algorithm).update(content).digest('hex')
       if (actual !== hash) throw new Error('樱花穿透客户端哈希校验失败')
     }
-    await fs.promises.rename(tempPath, FRPC_PATH)
+    await fs.promises.rename(tempPath, frpcPath())
     onProgress({ stage: 'finish', message: '樱花穿透客户端已就绪', current: 1, total: 1, file: 'frpc.exe' })
   } catch (err) {
     try {
@@ -210,9 +215,9 @@ export async function startSakuraTunnel(
   await ensureFrpc(onProgress, signal)
   if (signal?.aborted) return { ok: false, message: '已取消客户端下载' }
 
-  ensureDir(TOOL_DIR)
-  const child = spawn(FRPC_PATH, ['-f', `${token}:${id}`], {
-    cwd: TOOL_DIR,
+  ensureDir(toolDir())
+  const child = spawn(frpcPath(), ['-f', `${token}:${id}`], {
+    cwd: toolDir(),
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   })

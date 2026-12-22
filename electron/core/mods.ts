@@ -4,6 +4,7 @@ import crypto from 'node:crypto'
 import AdmZip from 'adm-zip'
 import { modsDir, resolveGameDir, ensureDir } from './paths'
 import { downloadFile } from './download'
+import { netFetch } from './http'
 import { isCancelled } from './cancel'
 import type { DownloadProgress, ModFile, ModUpdate } from '../../src/shared/types'
 
@@ -149,7 +150,7 @@ interface RawUpdateVersion {
 
 /** 请求 Modrinth，404 视为未收录返回 null */
 async function modrinth<T>(url: string): Promise<T | null> {
-  const res = await fetch(url, {
+  const res = await netFetch(url, {
     headers: { 'User-Agent': MODRINTH_UA, Accept: 'application/json' },
   })
   if (res.status === 404) return null

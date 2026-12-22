@@ -228,7 +228,7 @@ export function Home() {
       <div className="quick-row">
         <button className="quick-card" onClick={() => window.api.game.openDir()}>
           <div className="qc-icon">
-            <Icon name="folder" size={17} />
+            <Icon name="folder" size={15} />
           </div>
           <div className="grow">
             <div className="qc-title">游戏目录</div>
@@ -238,7 +238,7 @@ export function Home() {
 
         <button className="quick-card" onClick={() => setPage('settings')}>
           <div className="qc-icon">
-            <Icon name="memory" size={17} />
+            <Icon name="memory" size={15} />
           </div>
           <div className="grow">
             <div className="qc-title">内存分配</div>
@@ -250,11 +250,24 @@ export function Home() {
 
         <button className="quick-card" onClick={() => setPage('logs')}>
           <div className="qc-icon">
-            <Icon name="file" size={17} />
+            <Icon name="file" size={15} />
           </div>
           <div className="grow">
             <div className="qc-title">运行日志</div>
             <div className="qc-desc">查看启动输出与错误</div>
+          </div>
+        </button>
+
+        <button
+          className="quick-card"
+          onClick={() => window.api.system.openExternal('https://zh.minecraft.wiki/')}
+        >
+          <div className="qc-icon">
+            <Icon name="info" size={15} />
+          </div>
+          <div className="grow">
+            <div className="qc-title">MC 中文 Wiki</div>
+            <div className="qc-desc">查询方块与游戏机制</div>
           </div>
         </button>
       </div>

@@ -151,6 +151,10 @@
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow-sm);
+  transition:
+    background-color var(--motion-normal) ease,
+    border-color var(--motion-normal) ease,
+    box-shadow var(--motion-normal) ease;
 }
 
 .page {
@@ -749,6 +753,17 @@ select.input {
   z-index: 500;
   animation: fadeIn var(--motion-fast) ease-out both;
   padding: 40px;
+  overscroll-behavior: contain;
+}
+
+/* 弹窗打开期间锁定底层页面滚动，滚轮不再带动上一级列表 */
+html.modal-open .page {
+  overflow: hidden;
+}
+
+.modal,
+.modal-body {
+  overscroll-behavior: contain;
 }
 .modal {
   width: 100%;
@@ -944,17 +959,17 @@ select.input {
 
 .quick-row {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 10px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
   flex-shrink: 0;
   margin-top: auto;
 }
 .quick-card {
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 12px 14px;
-  border-radius: var(--radius);
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
   background: var(--surface);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-sm);
@@ -968,9 +983,9 @@ select.input {
   border-color: var(--border-strong);
 }
 .qc-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
+  width: 27px;
+  height: 27px;
+  border-radius: 8px;
   display: grid;
   place-items: center;
   background: var(--primary-soft);
@@ -978,13 +993,13 @@ select.input {
   flex-shrink: 0;
 }
 .qc-title {
-  font-size: 12.5px;
+  font-size: 11.5px;
   font-weight: 600;
 }
 .qc-desc {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--text-3);
-  margin-top: 2px;
+  margin-top: 1px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1284,7 +1299,9 @@ select.input {
   background-position: center;
   background-repeat: no-repeat;
   pointer-events: none;
-  transition: opacity 0.2s;
+  transition:
+    opacity var(--motion-slow) var(--ease-standard),
+    filter var(--motion-slow) var(--ease-standard);
 }
 
 .app > .titlebar,
@@ -1294,12 +1311,12 @@ select.input {
 }
 
 [data-bg='true'] .titlebar {
-  background: color-mix(in srgb, var(--bg) 62%, transparent);
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
   backdrop-filter: blur(14px);
 }
 
 [data-bg='true'] .sidebar {
-  background: color-mix(in srgb, var(--surface) 58%, transparent);
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
   backdrop-filter: blur(14px);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -1308,21 +1325,27 @@ select.input {
 }
 
 [data-bg='true'] .content {
-  background: color-mix(in srgb, var(--bg-alt) 62%, transparent);
-  backdrop-filter: blur(16px);
+  /* 开启背景图后不再覆盖遮罩，让右侧背景图完整透出 */
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
 }
 
 /* ============ 背景图：控件半透明，悬停还原 ============ */
-/* 开启背景图后，控件默认半透明以透出背景；鼠标悬停时恢复为不透明样式，保证阅读清晰 */
+/* 开启背景图后控件仍保留足够底色，保证内部文字清晰可读 */
 [data-bg='true'] {
-  --glass-1: color-mix(in srgb, var(--surface) 46%, transparent);
-  --glass-2: color-mix(in srgb, var(--surface-2) 44%, transparent);
+  --glass-1: color-mix(in srgb, var(--surface) 82%, transparent);
+  --glass-2: color-mix(in srgb, var(--surface-2) 78%, transparent);
 }
 
 [data-bg='true'] .card {
   background: var(--glass-1);
   backdrop-filter: blur(10px);
-  transition: background-color 0.18s, box-shadow 0.18s, border-color 0.18s;
+  transition:
+    background-color var(--motion-normal) ease,
+    box-shadow var(--motion-normal) ease,
+    border-color var(--motion-normal) ease;
 }
 
 [data-bg='true'] .card:hover {

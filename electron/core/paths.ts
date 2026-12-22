@@ -12,9 +12,25 @@ export function ensureDir(dir: string) {
   return dir
 }
 
-/** 默认的 .minecraft 目录 */
+/** 启动器自身所在目录：便携版为 exe 所在目录，开发环境为项目根目录 */
+export function launcherRootDir(): string {
+  const portableDir = process.env.PORTABLE_EXECUTABLE_DIR
+  if (portableDir) return portableDir
+  if (app.isPackaged) return path.dirname(app.getPath('exe'))
+  return process.cwd()
+}
+
+/**
+ * 默认游戏目录：优先沿用启动器所在目录下的 .minecraft，
+ * 不存在时自动创建；目录不可写时退回系统用户目录。
+ */
 export function defaultGameDir(): string {
-  return path.join(app.getPath('appData'), '.minecraft')
+  const portableDir = path.join(launcherRootDir(), '.minecraft')
+  try {
+    return ensureDir(portableDir)
+  } catch {
+    return ensureDir(path.join(app.getPath('appData'), '.minecraft'))
+  }
 }
 
 export function resolveGameDir(custom?: string): string {

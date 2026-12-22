@@ -4,7 +4,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
 import { loadConfig, saveConfig } from './core/config'
-import { ensureDir, resolveGameDir, versionsDir, LOG_DIR, APP_DIR, totalMemoryMB, freeMemoryMB } from './core/paths'
+import { ensureDir, resolveGameDir, versionsDir, LOG_DIR, APP_DIR, totalMemoryMB, freeMemoryMB, defaultGameDir, launcherRootDir } from './core/paths'
 import { scanVersions, deleteVersion } from './core/versions'
 import { resolvePublishedCoreVersions } from './core/coreVersion'
 import { detectJava, probeJava, pickJava, requiredJavaMajor } from './core/java'
@@ -21,13 +21,17 @@ import { getSakuraStatus, setSakuraToken, startSakuraTunnel, stopSakuraTunnel, s
 import { loadAccounts, upsertAccount, removeAccount, getAccount } from './core/accounts'
 import { requestDeviceCode, pollDeviceCode, loginWithMicrosoft, refreshMicrosoftToken } from './core/auth/microsoft'
 import { webLogin } from './core/auth/msWebLogin'
-import { friendlyAuthError } from './core/http'
+import { friendlyAuthError, applyProxy } from './core/http'
 import { authlibLogin, ensureAuthlibJar, normalizeServer } from './core/auth/authlib'
-import { getSkin, uploadSkin, resetSkin, uploadOfflineAvatar } from './core/skin'
+import { getSkin, uploadSkin, resetSkin, uploadOfflineAvatar, offlineSkinFile } from './core/skin'
+import { ensureSkinServer, registerOfflineSkin, stopSkinServer } from './core/skinServer'
 import { beginJob, cancelJob, endJob, isCancelled } from './core/cancel'
 import { applyPortableUpdate, checkLauncherUpdate, downloadUpdate } from './core/update'
 import type { Account, ResourceSource, ResourceType } from '../src/shared/types'
 import { scanMods, toggleMod, deleteMod, checkModUpdates, updateMod } from './core/mods'
+import { downloadJavaRuntime } from './core/javaDownload'
+import { listSaves, backupSave, listBackups, restoreBackup, deleteBackup, backupRoot } from './core/saves'
+import { diagnose, exportBundle } from './core/crash'
 import { log, setLogSink } from './core/log'
 import type { DownloadProgress, LaunchProgress, MemoryOptimizeResult, ModUpdate } from '../src/shared/types'
 
@@ -39,6 +43,9 @@ let mainWindow: BrowserWindow | null = null
 let stopWindowWatch: (() => void) | null = null
 /** 是否由用户在启动器中主动结束游戏（用于抑制重复提示） */
 let manualKill = false
+/** 最近一次启动的版本与退出码，供崩溃诊断使用 */
+let lastLaunchVersion = ''
+let lastExitCode: number | null = null
 
 // 捕获主进程异常，写入日志并尽量保持启动器运行，避免点击登录时直接退出
 process.on('uncaughtException', (err) => {
@@ -61,6 +68,8 @@ function createWindow() {
     show: true,
     backgroundColor: '#eef1f6',
     title: 'HyperZoLauncher',
+    // 开发模式下窗口与任务栏使用自定义图标；生产模式下 Windows 自动读取 exe 内嵌图标
+    icon: path.join(__dirname, '../build/icon.ico'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -129,6 +138,16 @@ function versionOwnDir(rootDir: string, versionId?: string): boolean {
   return fs.existsSync(path.join(versionsDir(rootDir), versionId, 'mods'))
 }
 
+/** 该版本实际使用的游戏目录（考虑版本独立设置与版本隔离） */
+function effectiveGameDirFor(versionId?: string): string {
+  const cfg = loadConfig()
+  const version = versionId || cfg.selectedVersion
+  const custom = version ? cfg.versionSettings?.[version]?.gameDir?.trim() : ''
+  const root = resolveGameDir(custom || cfg.gameDir)
+  if (version && versionOwnDir(root, version)) return path.join(versionsDir(root), version)
+  return root
+}
+
 /** 合并全局设置与版本独立设置，得到该版本实际生效的启动参数 */
 function effectiveLaunchSettings(versionId: string) {
   const cfg = loadConfig()
@@ -190,12 +209,26 @@ async function resolveLaunchAccount(): Promise<LaunchAccount> {
   }
 
   if (acc.type === 'offline') {
-    return {
+    const launch: LaunchAccount = {
       name: acc.name,
       uuid: acc.uuid || offlineUuid(acc.name),
       accessToken: '0',
       userType: 'legacy',
     }
+    // 有本地皮肤时启动本地皮肤服务，并注入 authlib-injector 让游戏读取
+    const skin = offlineSkinFile(launch.uuid)
+    if (skin) {
+      try {
+        const url = await ensureSkinServer()
+        registerOfflineSkin(launch.uuid, launch.name, skin.file, skin.variant)
+        launch.skinServerUrl = url
+        launch.skinJar = await ensureAuthlibJar()
+      } catch (err) {
+        // 注入失败不阻塞启动，游戏内会回退为默认皮肤
+        log('warn', `离线皮肤注入失败，已跳过：${(err as Error).message}`)
+      }
+    }
+    return launch
   }
 
   if (acc.type === 'microsoft') {
@@ -255,7 +288,12 @@ function imageToDataUrl(file: string): string {
 
 function registerIpc() {
   ipcMain.handle('config:get', () => loadConfig())
-  ipcMain.handle('config:set', (_e, patch) => saveConfig(patch))
+  ipcMain.handle('config:set', (_e, patch) => {
+    const next = saveConfig(patch)
+    // 代理设置变化后立即应用到 Chromium 网络栈
+    if ('proxyMode' in patch || 'proxyUrl' in patch) void applyProxy(next)
+    return next
+  })
 
   ipcMain.handle('system:info', () => {
     const cfg = loadConfig()
@@ -540,9 +578,22 @@ function registerIpc() {
   )
 
   ipcMain.handle('java:detect', async (_e, custom?: string, deep?: boolean) => {
+    const cfg = loadConfig()
     // 未显式指定时带上已保存的 Java 路径，保证重启后仍能被识别并显示
-    const saved = loadConfig().javaPath
-    return detectJava(custom || saved || undefined, !!deep)
+    const saved = cfg.javaPath
+    const cached = cfg.javaDeepPaths || []
+    const list = await detectJava(custom || saved || undefined, !!deep, cached)
+    if (deep) {
+      // 记住深度扫描找到的路径，下次启动直接复用，不再全盘扫描
+      const merged = [...new Set([...cached, ...list.map((j) => j.path)])]
+      saveConfig({ javaDeepPaths: merged })
+      log('info', `深度扫描完成，已缓存 ${merged.length} 个 Java 路径`)
+    } else if (cached.length) {
+      // 清理已被删除或卸载的路径，避免缓存无限增长
+      const alive = cached.filter((p) => fs.existsSync(p))
+      if (alive.length !== cached.length) saveConfig({ javaDeepPaths: alive })
+    }
+    return list
   })
   ipcMain.handle('java:probe', async (_e, p: string) => probeJava(p))
 
@@ -769,6 +820,7 @@ function registerIpc() {
       sendLaunchProgress({ stage: 'error', message: result.message, percent: 100 })
       return result
     }
+    lastLaunchVersion = cfg.selectedVersion
 
     if (effective.keepLauncherOpen) {
       sendLaunchProgress({
@@ -1064,9 +1116,9 @@ function registerIpc() {
   ipcMain.handle('skin:upload', async (_e, accountId: string, variant: 'classic' | 'slim') => {
     const offline = getAccount(accountId)?.type === 'offline'
     const result = await dialog.showOpenDialog(mainWindow!, {
-      title: offline ? '选择本地头像图片' : '选择皮肤文件',
+      title: offline ? '选择离线皮肤文件（PNG）' : '选择皮肤文件',
       filters: offline
-        ? [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'] }]
+        ? [{ name: 'PNG 皮肤', extensions: ['png'] }]
         : [{ name: '皮肤图片', extensions: ['png'] }],
       properties: ['openFile'],
     })
@@ -1077,6 +1129,83 @@ function registerIpc() {
   })
 
   ipcMain.handle('skin:reset', async (_e, accountId: string) => resetSkin(accountId))
+
+  // ---- Java 运行时下载 ----
+  ipcMain.handle('java:download', async (_e, major: number) => {
+    const signal = beginJob('download')
+    try {
+      return await downloadJavaRuntime(major, sendProgress, signal)
+    } catch (err) {
+      return { ok: false, message: `Java 下载失败：${(err as Error).message}` }
+    } finally {
+      endJob('download', signal)
+    }
+  })
+
+  // ---- 下载源测速 ----
+  ipcMain.handle('system:testSource', async () => {
+    const measure = async (source: 'official' | 'bmclapi') => {
+      const started = Date.now()
+      try {
+        await fetchJson<unknown>(hosts(source).manifest, 0)
+        return Date.now() - started
+      } catch {
+        return 999999
+      }
+    }
+    const [officialMs, bmclapiMs] = await Promise.all([measure('official'), measure('bmclapi')])
+    return {
+      source: (bmclapiMs <= officialMs ? 'bmclapi' : 'official') as 'official' | 'bmclapi',
+      officialMs,
+      bmclapiMs,
+    }
+  })
+
+  // ---- 存档管理 ----
+  ipcMain.handle('saves:list', (_e, gameDir?: string, versionId?: string) => {
+    const base = gameDir ? resolveGameDir(gameDir) : effectiveGameDirFor(versionId)
+    return listSaves(path.join(base, 'saves'))
+  })
+
+  ipcMain.handle('saves:backup', (_e, saveId: string, gameDir?: string, versionId?: string) => {
+    try {
+      const base = gameDir ? resolveGameDir(gameDir) : effectiveGameDirFor(versionId)
+      const info = backupSave(path.join(base, 'saves'), saveId)
+      return { ok: true, message: `已备份存档「${saveId}」`, file: info.file }
+    } catch (err) {
+      return { ok: false, message: (err as Error).message }
+    }
+  })
+
+  ipcMain.handle('saves:backups', () => listBackups())
+
+  ipcMain.handle('saves:restore', (_e, file: string, gameDir?: string, versionId?: string) => {
+    const base = gameDir ? resolveGameDir(gameDir) : effectiveGameDirFor(versionId)
+    return restoreBackup(file, path.join(base, 'saves'))
+  })
+
+  ipcMain.handle('saves:removeBackup', (_e, file: string) => deleteBackup(file))
+
+  ipcMain.handle('saves:openDir', async (_e, kind: 'game' | 'backup') => {
+    const target = kind === 'backup' ? backupRoot() : path.join(effectiveGameDirFor(), 'saves')
+    ensureDir(target)
+    await shell.openPath(target)
+  })
+
+  // ---- 崩溃诊断 ----
+  ipcMain.handle('crash:diagnose', (_e, gameDir?: string, versionId?: string) => {
+    const version = versionId || loadConfig().selectedVersion
+    if (!version) return null
+    const base = gameDir ? resolveGameDir(gameDir) : effectiveGameDirFor(version)
+    return diagnose({ gameDir: base, versionId: version, exitCode: lastExitCode })
+  })
+
+  ipcMain.handle('crash:export', async (_e, report, gameDir?: string) => {
+    if (!report) return { ok: false, message: '没有可导出的诊断结果' }
+    const base = gameDir ? resolveGameDir(gameDir) : effectiveGameDirFor(report.versionId)
+    const javas = await detectJava()
+    return exportBundle(report, { gameDir: base, config: loadConfig(), javas })
+  })
 
   ipcMain.handle('dialog:pickJava', async () => {
     const result = await dialog.showOpenDialog(mainWindow!, {
@@ -1117,11 +1246,26 @@ setLogSink((level, text) => {
 })
 
 setGameExitHandler((code) => {
+  lastExitCode = code
   if (manualKill) {
     manualKill = false
     return
   }
   mainWindow?.webContents.send('launcher:gameExit', code)
+  // 异常退出时自动诊断，并把结论推送到界面
+  if (code !== null && code !== 0 && lastLaunchVersion) {
+    try {
+      const report = diagnose({
+        gameDir: effectiveGameDirFor(lastLaunchVersion),
+        versionId: lastLaunchVersion,
+        exitCode: code,
+      })
+      log('warn', `崩溃诊断：${report.findings.map((f) => f.title).join(' / ')}`)
+      mainWindow?.webContents.send('launcher:crashReport', report)
+    } catch (err) {
+      log('warn', `崩溃诊断失败：${(err as Error).message}`)
+    }
+  }
 })
 
 const gotLock = app.requestSingleInstanceLock()
@@ -1137,6 +1281,16 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     registerIpc()
+    // 应用用户配置的代理，后续下载与认证都走同一套网络设置
+    void applyProxy(loadConfig())
+    // 确保启动器所在目录存在 .minecraft，已存在则直接沿用
+    log('info', `游戏目录：${defaultGameDir()}`)
+    // 提前创建 tools 目录，用于存放樱花穿透等内置工具
+    try {
+      ensureDir(path.join(launcherRootDir(), 'tools'))
+    } catch (err) {
+      log('warn', `无法创建 tools 目录：${(err as Error).message}`)
+    }
     createWindow()
     log('info', 'PlainCraft 启动器已就绪')
 
@@ -1164,6 +1318,7 @@ if (!gotLock) {
   app.on('will-quit', () => {
     stopWindowWatch?.()
     stopWindowWatch = null
+    stopSkinServer()
     void stopAllSakura()
   })
 }

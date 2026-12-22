@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Icon } from './icons'
+import { Mask } from './Mask'
 import { AccountAvatar } from './SkinAvatar'
 import { useStore } from '../store/useStore'
 import { DEFAULT_MICROSOFT_CLIENT_ID } from '../shared/defaults'
@@ -169,7 +170,7 @@ export function AccountModal({
   }
 
   return (
-    <div className="mask" onClick={onClose}>
+    <Mask onClose={onClose}>
       <div className="modal" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <Icon name="user" size={17} />
@@ -514,6 +515,6 @@ export function AccountModal({
           )}
         </div>
       </div>
-    </div>
+    </Mask>
   )
 }

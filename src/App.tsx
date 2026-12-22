@@ -7,6 +7,7 @@ import { Home } from './pages/Home'
 import { Versions } from './pages/Versions'
 import { Mods } from './pages/Mods'
 import { Resources } from './pages/Resources'
+import { Saves } from './pages/Saves'
 import { Multiplayer } from './pages/Multiplayer'
 import { Settings } from './pages/Settings'
 import { Logs } from './pages/Logs'
@@ -129,12 +130,21 @@ export default function App() {
         .getState()
         .toast(`发现启动器新版本 ${u.version}，可在「设置 → 启动器信息与更新」中安装`, 'info')
     })
+    // 游戏异常退出后，主进程会自动诊断并推送结论
+    const offCrash = window.api.crash.onCrashReport((report) => {
+      useStore.getState().setCrash(report)
+      const first = report.findings[0]
+      useStore
+        .getState()
+        .toast(`游戏异常退出：${first?.title || '已生成诊断'}，可在「日志」页查看`, 'error')
+    })
     return () => {
       offLog()
       offProgress()
       offLaunch()
       offExit()
       offUpdate()
+      offCrash()
     }
   }, [])
 
@@ -158,6 +168,7 @@ export default function App() {
           {page === 'versions' && <Versions />}
           {page === 'mods' && <Mods />}
           {page === 'resources' && <Resources />}
+          {page === 'saves' && <Saves />}
           {page === 'multiplayer' && <Multiplayer />}
           {page === 'settings' && <Settings />}
           {page === 'logs' && <Logs />}

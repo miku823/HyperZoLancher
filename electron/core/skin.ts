@@ -34,8 +34,15 @@ function localAvatarFiles(uuid: string): string[] {
   }
 }
 
-function readLocalAvatar(uuid: string): SkinInfo | null {
+/** 离线账号本地皮肤文件，供本地皮肤服务在游戏内使用 */
+export function offlineSkinFile(uuid: string): { file: string; variant: 'classic' | 'slim' } | null {
   const files = localAvatarFiles(uuid)
+  const png = files.find((f) => f.toLowerCase().endsWith('.png'))
+  if (!png) return null
+  return { file: png, variant: 'classic' }
+}
+
+function readLocalAvatar(uuid: string): SkinInfo | null {  const files = localAvatarFiles(uuid)
   if (!files.length) return null
   const file = files[0]
   const ext = path.extname(file).slice(1).toLowerCase()
@@ -69,9 +76,13 @@ export async function uploadOfflineAvatar(accountId: string, filePath: string): 
   if (acc.type !== 'offline') throw new Error('该账号不是离线账号，请使用在线皮肤上传。')
 
   const ext = path.extname(filePath).slice(1).toLowerCase()
-  if (!IMAGE_MIME[ext]) throw new Error('请选择 PNG / JPG / WEBP / BMP 格式的图片。')
+  // 离线皮肤会直接交给游戏使用，只接受游戏支持的 PNG 皮肤图
+  if (ext !== 'png') throw new Error('离线皮肤请选择 PNG 格式（64×64）的皮肤图片。')
   const buf = fs.readFileSync(filePath)
-  if (buf.length > 8 * 1024 * 1024) throw new Error('图片过大，请选择 8MB 以内的图片。')
+  if (buf.length > 4 * 1024 * 1024) throw new Error('皮肤图片过大，请选择 4MB 以内的 PNG 图片。')
+  if (buf.length < 8 || buf[0] !== 0x89 || buf.toString('ascii', 1, 4) !== 'PNG') {
+    throw new Error('皮肤文件不是有效的 PNG 图片。')
+  }
 
   clearLocalAvatar(acc.uuid)
   fs.writeFileSync(path.join(localDir(), `${uuidKey(acc.uuid)}.${ext}`), buf)

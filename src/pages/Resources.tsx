@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from '../components/icons'
+import { Mask } from '../components/Mask'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL, formatDate } from '../utils/format'
 import type {
@@ -125,12 +126,6 @@ function formatCount(n: number): string {
   return String(n)
 }
 
-/** 从版本 ID 中推断原版版本号，例如 fabric-loader-0.15.11-1.20.1 -> 1.20.1 */
-function inferMcVersion(versionId: string): string {
-  const m = versionId.match(/1\.\d+(?:\.\d+)?/)
-  return m ? m[0] : ''
-}
-
 /** 大版本号，例如 1.20.1 -> 1.20 */
 function majorOf(mcVersion: string): string {
   const m = mcVersion.match(/^(\d+\.\d+)/)
@@ -236,19 +231,6 @@ export function Resources() {
       cancelled = true
     }
   }, [config.downloadSource])
-
-  useEffect(() => {
-    if (manualVersion.current) return
-    // 已经有选择时不自动覆盖，避免小版本列表被重置后消失
-    if (majorVersion || gameVersion) return
-    // 自定义版本名的版本用识别出的核心版本，标准版本名则直接解析
-    const local = versions.find((v) => v.id === config.selectedVersion)
-    const inferred = local?.coreVersion || inferMcVersion(config.selectedVersion)
-    if (inferred && mcVersions.includes(inferred)) {
-      setGameVersion(inferred)
-      setMajorVersion(majorOf(inferred))
-    }
-  }, [config.selectedVersion, versions, mcVersions, majorVersion, gameVersion])
 
   // 默认按当前版本的加载器过滤模组
   useEffect(() => {
@@ -371,32 +353,18 @@ export function Resources() {
     }
   }
 
-  /** 在已安装版本中挑选与模组适配的版本（优先完全匹配，其次同版本号，最后交给用户选择） */
-  function pickModTargets(version: ResourceVersion): LocalVersion[] {
-    const mcSet = new Set(version.gameVersions)
-    const loaders = version.loaders.filter((l) =>
-      ['fabric', 'forge', 'neoforge', 'quilt'].includes(l),
-    )
-    const sameMc = versions.filter((v) => mcSet.has(v.coreVersion || inferMcVersion(v.id)))
-    const exact = sameMc.filter((v) => loaders.length === 0 || loaders.includes(v.loader))
-    if (exact.length) return exact
-    if (sameMc.length) return sameMc
-    return versions
-  }
-
   async function installFromModal(hit: ResourceHit, version: ResourceVersion) {
-    // 模组：先识别合适的已安装版本，并让用户确认安装到的 mods 文件夹
+    // 模组：列出全部已安装版本，由用户自行选择安装位置，不再自动匹配
     if (hit.projectType === 'mod') {
       if (versions.length === 0) {
         toast('还没有安装任何版本，请先下载游戏版本', 'error')
         return
       }
-      const candidates = pickModTargets(version)
       setPendingMod({
         hit,
         version,
-        candidates,
-        targetVersionId: candidates[0]?.id || '',
+        candidates: versions,
+        targetVersionId: '',
       })
       return
     }
@@ -728,13 +696,13 @@ function ModTargetModal({
   onCancel: () => void
   onConfirm: () => void | Promise<void>
 }) {
-  const version = candidates.find((v) => v.id === targetVersionId) || candidates[0]
+  const version = candidates.find((v) => v.id === targetVersionId) || null
   return (
-    <div className="mask" onClick={onCancel}>
+    <Mask onClose={onCancel}>
       <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520 }}>
         <div className="modal-head">
           <Icon name="folder" size={17} />
-          <div className="modal-title">确认模组安装位置</div>
+          <div className="modal-title">选择模组安装版本</div>
           <div style={{ flex: 1 }} />
           <button className="btn sm icon ghost" onClick={onCancel}>
             <Icon name="x" size={15} />
@@ -742,13 +710,14 @@ function ModTargetModal({
         </div>
         <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ fontSize: 12.5 }}>
-            将把《{hit.title}》安装到以下版本的 mods 文件夹：
+            请选择要把《{hit.title}》安装到哪个版本的 mods 文件夹：
           </div>
           <select
             className="input"
             value={version?.id || ''}
             onChange={(e) => onSelect(e.target.value)}
           >
+            <option value="">请选择版本…</option>
             {candidates.map((v) => (
               <option key={v.id} value={v.id}>
                 {v.id}
@@ -757,9 +726,11 @@ function ModTargetModal({
               </option>
             ))}
           </select>
-          <div className="mono muted" style={{ fontSize: 11 }}>
-            {gameDir ? `${gameDir}\\versions\\${version?.id || ''}\\mods` : `versions\\${version?.id || ''}\\mods`}
-          </div>
+          {version && (
+            <div className="mono muted" style={{ fontSize: 11 }}>
+              {gameDir ? `${gameDir}\\versions\\${version.id}\\mods` : `versions\\${version.id}\\mods`}
+            </div>
+          )}
           <div className="field-desc" style={{ marginTop: 0 }}>
             启动该版本时会自动加载这里的模组。
           </div>
@@ -774,7 +745,7 @@ function ModTargetModal({
           </div>
         </div>
       </div>
-    </div>
+    </Mask>
   )
 }
 
@@ -823,7 +794,7 @@ function VersionModal({
   }, [hit.id, hit.projectType, gameVersion, loader, source])
 
   return (
-    <div className="mask" onClick={onClose}>
+    <Mask onClose={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 620 }}>
         <div className="modal-head">
           <Icon name="download" size={17} />
@@ -881,6 +852,6 @@ function VersionModal({
           )}
         </div>
       </div>
-    </div>
+    </Mask>
   )
 }

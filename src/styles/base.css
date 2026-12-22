@@ -33,9 +33,9 @@
   --sidebar-w: 74px;
 
   /* 全局动效：只动画 transform / opacity，避免触发布局重排 */
-  --motion-fast: 140ms;
-  --motion-normal: 240ms;
-  --motion-slow: 340ms;
+  --motion-fast: 170ms;
+  --motion-normal: 290ms;
+  --motion-slow: 400ms;
   --ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-emphasized: cubic-bezier(0.16, 1, 0.3, 1);
 
@@ -85,6 +85,9 @@ body {
   -webkit-font-smoothing: antialiased;
   user-select: none;
   cursor: default;
+  transition:
+    background-color var(--motion-normal) ease,
+    color var(--motion-normal) ease;
 }
 
 button,
@@ -137,7 +140,9 @@ textarea {
   }
   100% {
     opacity: 1;
-    transform: translateY(0);
+    /* 结束帧还原为 none：页面滚动容器若长期保留 transform，
+       会把内部 position: fixed 的弹窗当作绝对定位子元素并裁切 */
+    transform: none;
   }
 }
 
