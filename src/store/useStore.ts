@@ -207,8 +207,12 @@ export const useStore = create<State>((set, get) => ({
     }
     if (progress) {
       set({ progress })
-      // 主进程直接上报的完成/失败状态同样自动收起，避免进度框一直停留
-      if (progress.stage === 'finish' || progress.stage === 'error') {
+      // 主进程直接上报的完成 / 失败 / 取消状态同样自动收起，避免进度框一直停留
+      if (
+        progress.stage === 'finish' ||
+        progress.stage === 'error' ||
+        progress.stage === 'cancelled'
+      ) {
         progressClearTimer = setTimeout(() => {
           progressClearTimer = null
           set({ progress: null })
@@ -220,11 +224,18 @@ export const useStore = create<State>((set, get) => ({
     if (!prev) return
     // 下载结束后不立刻收起浮窗：先显示完成状态，停留 3 秒再自动消失
     const failed = prev.stage === 'error'
+    const cancelled = prev.stage === 'cancelled'
     set({
       progress: {
         ...prev,
-        stage: failed ? 'error' : 'finish',
-        message: failed ? prev.message || '下载失败' : prev.stage === 'finish' ? prev.message : '下载完成',
+        stage: failed ? 'error' : cancelled ? 'cancelled' : 'finish',
+        message: failed
+          ? prev.message || '下载失败'
+          : cancelled
+            ? prev.message || '已取消下载'
+            : prev.stage === 'finish'
+              ? prev.message
+              : '下载完成',
         current: 1,
         total: 1,
         speed: 0,

@@ -53,12 +53,18 @@ function majorOf(mcVersion: string): string {
 
 function ProgressBar({ p }: { p: DownloadProgress }) {
   const pct = p.total > 0 ? Math.min(100, Math.round((p.current / p.total) * 100)) : 0
+  const done = p.stage === 'finish' || p.stage === 'error' || p.stage === 'cancelled'
   return (
     <div className="progress-box">
       <div className="progress-meta">
         <Icon name="download" size={14} />
         <span>{p.message || '处理中'}</span>
         <span className="progress-count">{p.total > 0 ? `${p.current} / ${p.total}` : ''}</span>
+        {!done && (
+          <button className="btn sm" title="取消下载" onClick={() => window.api.download.cancel()}>
+            取消
+          </button>
+        )}
       </div>
       <div className="progress">
         <div
@@ -149,12 +155,14 @@ export function Resources() {
     if (manualVersion.current) return
     // 已经有选择时不自动覆盖，避免小版本列表被重置后消失
     if (majorVersion || gameVersion) return
-    const inferred = inferMcVersion(config.selectedVersion)
+    // 自定义版本名的版本用识别出的核心版本，标准版本名则直接解析
+    const local = versions.find((v) => v.id === config.selectedVersion)
+    const inferred = local?.coreVersion || inferMcVersion(config.selectedVersion)
     if (inferred && mcVersions.includes(inferred)) {
       setGameVersion(inferred)
       setMajorVersion(majorOf(inferred))
     }
-  }, [config.selectedVersion, mcVersions, majorVersion, gameVersion])
+  }, [config.selectedVersion, versions, mcVersions, majorVersion, gameVersion])
 
   // 默认按当前版本的加载器过滤模组
   useEffect(() => {
@@ -228,6 +236,9 @@ export function Resources() {
         if (res.id) await saveConfig({ selectedVersion: res.id })
         await refreshVersions()
         toast(res.message, 'success')
+      } else if (res.message.includes('取消')) {
+        toast('已取消导入', 'info')
+        setProgress({ stage: 'cancelled', message: '已取消导入', current: 1, total: 1 })
       } else {
         toast(res.message, 'error')
       }
@@ -235,7 +246,8 @@ export function Resources() {
       toast(`导入失败：${(err as Error).message}`, 'error')
     } finally {
       setImporting(false)
-      setProgress(null)
+      const cur = useStore.getState().progress
+      setProgress(cur?.stage === 'cancelled' ? cur : null)
     }
   }
 
@@ -245,7 +257,7 @@ export function Resources() {
     const loaders = version.loaders.filter((l) =>
       ['fabric', 'forge', 'neoforge', 'quilt'].includes(l),
     )
-    const sameMc = versions.filter((v) => mcSet.has(inferMcVersion(v.id)))
+    const sameMc = versions.filter((v) => mcSet.has(v.coreVersion || inferMcVersion(v.id)))
     const exact = sameMc.filter((v) => loaders.length === 0 || loaders.includes(v.loader))
     if (exact.length) return exact
     if (sameMc.length) return sameMc
@@ -290,12 +302,16 @@ export function Resources() {
           await refreshVersions()
         }
         setTarget(null)
+        setProgress(null)
+      } else if (res.message.includes('取消')) {
+        toast('已取消下载', 'info')
+        setProgress({ stage: 'cancelled', message: '已取消下载', current: 1, total: 1 })
       } else {
         toast(res.message, 'error')
+        setProgress(null)
       }
     } catch (err) {
       toast(`下载失败：${(err as Error).message}`, 'error')
-    } finally {
       setProgress(null)
     }
   }
@@ -606,7 +622,9 @@ function ModTargetModal({
           >
             {candidates.map((v) => (
               <option key={v.id} value={v.id}>
-                {v.id} · {LOADER_LABEL[v.loader] || '未知加载器'}
+                {v.id}
+                {v.coreVersion && v.coreVersion !== v.id ? `（核心 ${v.coreVersion}）` : ''} ·{' '}
+                {LOADER_LABEL[v.loader] || '未知加载器'}
               </option>
             ))}
           </select>

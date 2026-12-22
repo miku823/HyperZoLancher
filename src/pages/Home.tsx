@@ -69,6 +69,7 @@ export function Home() {
             {versions.map((v) => (
               <option key={v.id} value={v.id}>
                 {v.id}
+                {v.coreVersion && v.coreVersion !== v.id ? `（${v.coreVersion}）` : ''}
               </option>
             ))}
           </select>
@@ -87,7 +88,11 @@ export function Home() {
               <Icon name={account?.type === 'microsoft' ? 'check' : 'user'} size={13} />
               {accountLabel}
               <span style={{ opacity: 0.45 }}>·</span>
-              {version ? version.id : '未选择版本'}
+              {version
+                ? version.coreVersion && version.coreVersion !== version.id
+                  ? `${version.id}（核心 ${version.coreVersion}）`
+                  : version.id
+                : '未选择版本'}
             </div>
           </div>
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignSelf: 'flex-start' }}>

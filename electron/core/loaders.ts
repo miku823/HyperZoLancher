@@ -18,6 +18,7 @@ import {
   writeLoaderSidecar,
 } from './versions'
 import { log } from './log'
+import { CancelledError } from './cancel'
 import type { DownloadProgress } from '../../src/shared/types'
 
 const FORGE_MAVEN_OFFICIAL = 'https://maven.minecraftforge.net'
@@ -121,6 +122,7 @@ function runInstaller(
   gameDir: string,
   label: string,
   onProgress: (p: DownloadProgress) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     onProgress({ stage: 'installer', message: `正在运行 ${label} 安装器…`, current: 0, total: 0 })
@@ -130,6 +132,9 @@ function runInstaller(
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let tail = ''
+    // 取消时立即结束安装器进程
+    const onAbort = () => child.kill()
+    signal?.addEventListener('abort', onAbort)
     const handle = (chunk: Buffer) => {
       const text = chunk.toString('utf8')
       tail = (tail + text).slice(-6000)
@@ -141,8 +146,16 @@ function runInstaller(
     }
     child.stdout?.on('data', handle)
     child.stderr?.on('data', handle)
-    child.on('error', (err) => reject(new Error(`无法启动安装器：${err.message}`)))
+    child.on('error', (err) => {
+      signal?.removeEventListener('abort', onAbort)
+      reject(new Error(`无法启动安装器：${err.message}`))
+    })
     child.on('close', (code) => {
+      signal?.removeEventListener('abort', onAbort)
+      if (signal?.aborted) {
+        reject(new CancelledError())
+        return
+      }
       if (code === 0) resolve()
       else reject(new Error(`${label} 安装器退出码 ${code}${tail ? `\n${tail.slice(-600)}` : ''}`))
     })
@@ -185,6 +198,8 @@ export function mergeLoaderIntoCore(
   const merged: Record<string, any> = { ...resolved.json, id: target }
   // 合并后的文件不再继承，避免指向自身导致递归
   delete merged.inheritsFrom
+  // 自定义版本名称：记录真实游戏核心版本，供启动器识别与模组匹配
+  if (target !== mc) merged.hyperzoCore = mc
   fs.writeFileSync(versionJsonPath(gameDir, target), JSON.stringify(merged, null, 2), 'utf-8')
   // 记录加载器信息：核心被重新安装覆盖时可自动恢复，不会出现加载器丢失
   writeLoaderSidecar(gameDir, target, { loader, version: loaderId, json: merged })
@@ -202,13 +217,15 @@ async function downloadFromMirrors(
   dest: string,
   label: string,
   onBytes?: (done: number, total: number, speed: number) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   let lastErr: unknown
   for (const url of urls) {
     try {
-      await downloadFile(url, dest, 1, 180000, undefined, onBytes)
+      await downloadFile(url, dest, 1, 180000, undefined, onBytes, signal)
       return
     } catch (err) {
+      if (err instanceof CancelledError) throw err
       lastErr = err
       log('warn', `${label} 下载失败（${url}）：${(err as Error).message}`)
     }
@@ -225,12 +242,36 @@ export interface LoaderInstallOptions {
   onProgress: (p: DownloadProgress) => void
   /** 自定义版本名称（版本文件夹名），默认使用游戏核心版本号 */
   targetId?: string
+  /** 取消令牌 */
+  signal?: AbortSignal
+}
+
+/** 取消安装时清理本次产生的版本目录，避免留下无法启动的半成品 */
+function cleanupCancelledInstall(
+  gameDir: string,
+  targetId: string,
+  mc: string,
+  targetExisted: boolean,
+  before?: Set<string>,
+) {
+  if (!targetExisted) {
+    fs.rmSync(path.join(versionsDir(gameDir), targetId), { recursive: true, force: true })
+  }
+  if (before) {
+    for (const v of scanVersions(gameDir)) {
+      if (!before.has(v.id) && v.id !== targetId) {
+        fs.rmSync(path.join(versionsDir(gameDir), v.id), { recursive: true, force: true })
+      }
+    }
+  }
+  log('info', `已取消安装，已清理 ${mc} 的未完成文件`)
 }
 
 /** 安装 Forge：下载官方安装器并以 --installClient 方式安装到游戏目录 */
 export async function installForge(opts: LoaderInstallOptions): Promise<string> {
   const gameDir = resolveGameDir(opts.gameDir)
   ensureDir(gameDir)
+  const signal = opts.signal
 
   let version = opts.version?.trim()
   if (version && version.startsWith(`${opts.mc}-`)) {
@@ -245,49 +286,64 @@ export async function installForge(opts: LoaderInstallOptions): Promise<string> 
 
   opts.onProgress({ stage: 'installer', message: `准备安装 Forge ${version}…`, current: 0, total: 0 })
   const targetId = (opts.targetId || '').trim() || opts.mc
-  await ensureVanillaForParent(gameDir, opts.mc, opts.source, opts.onProgress)
-  if (targetId !== opts.mc) {
-    // 自定义名称：在该名称下准备完整的原版核心（json + 客户端 jar）
-    await installVersion({
-      versionId: opts.mc,
-      gameDir,
-      source: opts.source,
-      onProgress: opts.onProgress,
-      targetId,
-    })
-  }
-  ensureLauncherProfiles(gameDir)
+  const targetExisted = fs.existsSync(path.join(versionsDir(gameDir), targetId))
+  let before: Set<string> | undefined
+  try {
+    await ensureVanillaForParent(gameDir, opts.mc, opts.source, opts.onProgress, signal)
+    if (targetId !== opts.mc) {
+      // 自定义名称：在该名称下准备完整的原版核心（json + 客户端 jar）
+      await installVersion({
+        versionId: opts.mc,
+        gameDir,
+        source: opts.source,
+        onProgress: opts.onProgress,
+        targetId,
+        signal,
+      })
+    }
+    ensureLauncherProfiles(gameDir)
 
-  const fileName = `forge-${opts.mc}-${version}-installer.jar`
-  const dest = path.join(installerCacheDir(), fileName)
-  const rel = `net/minecraftforge/forge/${opts.mc}-${version}/${fileName}`
-  const urls =
-    opts.source === 'bmclapi'
-      ? [`${FORGE_MAVEN_BMCL}/${rel}`, `${FORGE_MAVEN_OFFICIAL}/${rel}`]
-      : [`${FORGE_MAVEN_OFFICIAL}/${rel}`, `${FORGE_MAVEN_BMCL}/${rel}`]
-  if (!fs.existsSync(dest)) {
-    opts.onProgress({ stage: 'installer', message: `下载 Forge ${version} 安装器…`, current: 0, total: 0 })
-    await downloadFromMirrors(urls, dest, `Forge ${version} 安装器`, (done, total, speed) =>
-      opts.onProgress({
-        stage: 'installer',
-        message: `下载 Forge ${version} 安装器…`,
-        current: 0,
-        total: 0,
-        bytesDone: done,
-        bytesTotal: total,
-        speed,
-        file: `forge-${version}-installer.jar`,
-      }),
-    )
-  }
+    const fileName = `forge-${opts.mc}-${version}-installer.jar`
+    const dest = path.join(installerCacheDir(), fileName)
+    const rel = `net/minecraftforge/forge/${opts.mc}-${version}/${fileName}`
+    const urls =
+      opts.source === 'bmclapi'
+        ? [`${FORGE_MAVEN_BMCL}/${rel}`, `${FORGE_MAVEN_OFFICIAL}/${rel}`]
+        : [`${FORGE_MAVEN_OFFICIAL}/${rel}`, `${FORGE_MAVEN_BMCL}/${rel}`]
+    if (!fs.existsSync(dest)) {
+      opts.onProgress({ stage: 'installer', message: `下载 Forge ${version} 安装器…`, current: 0, total: 0 })
+      await downloadFromMirrors(
+        urls,
+        dest,
+        `Forge ${version} 安装器`,
+        (done, total, speed) =>
+          opts.onProgress({
+            stage: 'installer',
+            message: `下载 Forge ${version} 安装器…`,
+            current: 0,
+            total: 0,
+            bytesDone: done,
+            bytesTotal: total,
+            speed,
+            file: `forge-${version}-installer.jar`,
+          }),
+        signal,
+      )
+    }
 
-  const before = versionSnapshot(gameDir)
-  await runInstaller(opts.javaPath, dest, gameDir, `Forge ${version}`, opts.onProgress)
-  const loaderId = findNewVersion(before, gameDir, opts.mc)
-  const id = mergeLoaderIntoCore(gameDir, opts.mc, loaderId, 'forge', targetId)
-  log('info', `Forge ${opts.mc}-${version} 安装完成，已合并到版本 ${id}（加载器与游戏核心同目录）`)
-  opts.onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
-  return id
+    before = versionSnapshot(gameDir)
+    await runInstaller(opts.javaPath, dest, gameDir, `Forge ${version}`, opts.onProgress, signal)
+    const loaderId = findNewVersion(before, gameDir, opts.mc)
+    const id = mergeLoaderIntoCore(gameDir, opts.mc, loaderId, 'forge', targetId)
+    log('info', `Forge ${opts.mc}-${version} 安装完成，已合并到版本 ${id}（加载器与游戏核心同目录）`)
+    opts.onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
+    return id
+  } catch (err) {
+    if (err instanceof CancelledError) {
+      cleanupCancelledInstall(gameDir, targetId, opts.mc, targetExisted, before)
+    }
+    throw err
+  }
 }
 
 /** 安装 NeoForge：同样使用官方安装器，兼容 1.20.1 的旧坐标 (net.neoforged:forge) */
@@ -311,40 +367,56 @@ export async function installNeoForge(opts: LoaderInstallOptions): Promise<strin
 
   opts.onProgress({ stage: 'installer', message: `准备安装 NeoForge ${version}…`, current: 0, total: 0 })
   const targetId = (opts.targetId || '').trim() || opts.mc
-  await ensureVanillaForParent(gameDir, opts.mc, opts.source, opts.onProgress)
-  if (targetId !== opts.mc) {
-    // 自定义名称：在该名称下准备完整的原版核心（json + 客户端 jar）
-    await installVersion({
-      versionId: opts.mc,
-      gameDir,
-      source: opts.source,
-      onProgress: opts.onProgress,
-      targetId,
-    })
-  }
-  ensureLauncherProfiles(gameDir)
+  const signal = opts.signal
+  const targetExisted = fs.existsSync(path.join(versionsDir(gameDir), targetId))
+  let before: Set<string> | undefined
+  try {
+    await ensureVanillaForParent(gameDir, opts.mc, opts.source, opts.onProgress, signal)
+    if (targetId !== opts.mc) {
+      // 自定义名称：在该名称下准备完整的原版核心（json + 客户端 jar）
+      await installVersion({
+        versionId: opts.mc,
+        gameDir,
+        source: opts.source,
+        onProgress: opts.onProgress,
+        targetId,
+        signal,
+      })
+    }
+    ensureLauncherProfiles(gameDir)
 
-  if (!fs.existsSync(dest)) {
-    opts.onProgress({ stage: 'installer', message: `下载 NeoForge ${version} 安装器…`, current: 0, total: 0 })
-    await downloadFromMirrors(urls, dest, `NeoForge ${version} 安装器`, (done, total, speed) =>
-      opts.onProgress({
-        stage: 'installer',
-        message: `下载 NeoForge ${version} 安装器…`,
-        current: 0,
-        total: 0,
-        bytesDone: done,
-        bytesTotal: total,
-        speed,
-        file: `neoforge-${version}-installer.jar`,
-      }),
-    )
-  }
+    if (!fs.existsSync(dest)) {
+      opts.onProgress({ stage: 'installer', message: `下载 NeoForge ${version} 安装器…`, current: 0, total: 0 })
+      await downloadFromMirrors(
+        urls,
+        dest,
+        `NeoForge ${version} 安装器`,
+        (done, total, speed) =>
+          opts.onProgress({
+            stage: 'installer',
+            message: `下载 NeoForge ${version} 安装器…`,
+            current: 0,
+            total: 0,
+            bytesDone: done,
+            bytesTotal: total,
+            speed,
+            file: `neoforge-${version}-installer.jar`,
+          }),
+        signal,
+      )
+    }
 
-  const before = versionSnapshot(gameDir)
-  await runInstaller(opts.javaPath, dest, gameDir, `NeoForge ${version}`, opts.onProgress)
-  const loaderId = findNewVersion(before, gameDir, opts.mc)
-  const id = mergeLoaderIntoCore(gameDir, opts.mc, loaderId, 'neoforge', targetId)
-  log('info', `NeoForge ${version} 安装完成，已合并到版本 ${id}（加载器与游戏核心同目录）`)
-  opts.onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
-  return id
+    before = versionSnapshot(gameDir)
+    await runInstaller(opts.javaPath, dest, gameDir, `NeoForge ${version}`, opts.onProgress, signal)
+    const loaderId = findNewVersion(before, gameDir, opts.mc)
+    const id = mergeLoaderIntoCore(gameDir, opts.mc, loaderId, 'neoforge', targetId)
+    log('info', `NeoForge ${version} 安装完成，已合并到版本 ${id}（加载器与游戏核心同目录）`)
+    opts.onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
+    return id
+  } catch (err) {
+    if (err instanceof CancelledError) {
+      cleanupCancelledInstall(gameDir, targetId, opts.mc, targetExisted, before)
+    }
+    throw err
+  }
 }

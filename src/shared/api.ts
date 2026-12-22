@@ -4,9 +4,11 @@ import type {
   LaunchResult,
   LaunchProgress,
   LauncherConfig,
+  LauncherUpdate,
   MemoryOptimizeResult,
   LocalVersion,
   ModFile,
+  ModUpdate,
   RemoteVersion,
   SystemInfo,
   DownloadProgress,
@@ -51,6 +53,13 @@ export interface OpResult {
   ok: boolean
   message: string
   id?: string
+}
+
+/** 检查启动器更新的结果 */
+export interface UpdateCheckResult {
+  ok: boolean
+  message: string
+  update?: LauncherUpdate
 }
 
 export interface LauncherApi {
@@ -100,6 +109,14 @@ export interface LauncherApi {
       name?: string,
     ): Promise<OpResult>
     fabricLoaders(mcVersion: string): Promise<Array<{ version: string; stable: boolean }>>
+    installQuilt(
+      mcVersion: string,
+      loaderVersion: string | undefined,
+      gameDir: string | undefined,
+      source: Source,
+      name?: string,
+    ): Promise<OpResult>
+    quiltLoaders(mcVersion: string): Promise<Array<{ version: string; stable: boolean }>>
     forgeVersions(mcVersion: string): Promise<string[]>
     neoforgeVersions(mcVersion: string): Promise<string[]>
     installForge(
@@ -155,6 +172,22 @@ export interface LauncherApi {
     toggle(filePath: string, enable: boolean): Promise<boolean>
     remove(filePath: string): Promise<boolean>
     openDir(): Promise<void>
+    /** 检测可更新模组，返回 文件路径 → 更新信息 的映射 */
+    checkUpdates(gameDir: string | undefined, versionId?: string): Promise<Record<string, ModUpdate>>
+    /** 更新单个模组到指定版本，cancelled 表示用户取消了下载 */
+    update(filePath: string, update: ModUpdate): Promise<{ ok: boolean; cancelled: boolean }>
+  }
+  /** 下载任务控制：中断正在进行的版本 / 模组 / 整合包下载 */
+  download: {
+    cancel(): Promise<boolean>
+  }
+  launcher: {
+    /** 检查 GitHub Releases 是否有新版本 */
+    checkUpdate(): Promise<UpdateCheckResult>
+    /** 下载并安装更新（便携版会替换当前 exe 并重启） */
+    installUpdate(assetUrl: string, assetName?: string): Promise<OpResult>
+    /** 启动时检测到新版本的通知 */
+    onUpdateAvailable(cb: (update: LauncherUpdate) => void): () => void
   }
   dialog: {
     pickJava(): Promise<string | null>

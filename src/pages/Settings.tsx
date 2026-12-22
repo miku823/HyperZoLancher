@@ -4,6 +4,7 @@ import { AccountAvatar } from '../components/SkinAvatar'
 import { AccountModal } from '../components/AccountModal'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL, TYPE_LABEL } from '../utils/format'
+import type { LauncherUpdate } from '../shared/types'
 
 const COLORS = ['#0a84ff', '#0078d4', '#7c4dff', '#00a86b', '#ff6b35', '#e91e63', '#0fb5ba', '#5c6bc0']
 
@@ -63,6 +64,7 @@ export function Settings() {
   const refreshJava = useStore((s) => s.refreshJava)
   const refreshVersions = useStore((s) => s.refreshVersions)
   const toast = useStore((s) => s.toast)
+  const setProgress = useStore((s) => s.setProgress)
 
   const [nameDraft, setNameDraft] = useState(config.playerName)
   const [dirDraft, setDirDraft] = useState(config.gameDir)
@@ -81,6 +83,13 @@ export function Settings() {
   )
   const [accountOpen, setAccountOpen] = useState(false)
 
+  // 启动器更新
+  const [repoDraft, setRepoDraft] = useState(config.updateRepo)
+  const [updateChecking, setUpdateChecking] = useState(false)
+  const [updateInstalling, setUpdateInstalling] = useState(false)
+  const [updateMessage, setUpdateMessage] = useState('')
+  const [updateInfo, setUpdateInfo] = useState<LauncherUpdate | null>(null)
+
   const accounts = useStore((s) => s.accounts)
   const currentAccountId = useStore((s) => s.currentAccountId)
   const account = accounts.find((a) => a.id === currentAccountId) || null
@@ -91,6 +100,7 @@ export function Settings() {
   useEffect(() => setWidthDraft(String(config.gameWidth)), [config.gameWidth])
   useEffect(() => setHeightDraft(String(config.gameHeight)), [config.gameHeight])
   useEffect(() => setCfKeyDraft(config.curseforgeApiKey), [config.curseforgeApiKey])
+  useEffect(() => setRepoDraft(config.updateRepo), [config.updateRepo])
 
   useEffect(() => {
     let cancelled = false
@@ -182,6 +192,62 @@ export function Settings() {
       toast(msg, 'error')
     } finally {
       setMemOptimizing(false)
+    }
+  }
+
+  /** 检查启动器更新 */
+  async function checkUpdate() {
+    setUpdateChecking(true)
+    setUpdateMessage('')
+    setUpdateInfo(null)
+    try {
+      const res = await window.api.launcher.checkUpdate()
+      setUpdateMessage(res.message)
+      if (res.update) setUpdateInfo(res.update)
+      toast(res.message, res.ok ? 'info' : 'error')
+    } catch (err) {
+      const msg = `检查更新失败：${(err as Error).message}`
+      setUpdateMessage(msg)
+      toast(msg, 'error')
+    } finally {
+      setUpdateChecking(false)
+    }
+  }
+
+  /** 下载并安装启动器更新 */
+  async function installUpdate() {
+    if (!updateInfo) return
+    if (!updateInfo.assetUrl) {
+      toast('该版本没有可自动安装的安装包，已打开发布页，请手动下载', 'info')
+      window.api.system.openExternal(updateInfo.htmlUrl)
+      return
+    }
+    if (
+      !window.confirm(
+        `将下载并安装 HyperZoLauncher ${updateInfo.version}，安装完成后启动器会自动重启。\n是否继续？`,
+      )
+    ) {
+      return
+    }
+    setUpdateInstalling(true)
+    setProgress({ stage: 'update', message: '准备下载启动器更新…', current: 0, total: 0 })
+    try {
+      const res = await window.api.launcher.installUpdate(updateInfo.assetUrl, updateInfo.assetName)
+      if (res.ok) {
+        setProgress({ stage: 'update', message: res.message, current: 1, total: 1 })
+        toast(res.message, 'success')
+      } else if (res.message.includes('取消')) {
+        toast('已取消更新', 'info')
+        setProgress({ stage: 'cancelled', message: '已取消更新', current: 1, total: 1 })
+      } else {
+        toast(res.message, 'error')
+        setProgress(null)
+      }
+    } catch (err) {
+      toast(`更新失败：${(err as Error).message}`, 'error')
+      setProgress(null)
+    } finally {
+      setUpdateInstalling(false)
     }
   }
 
@@ -345,6 +411,7 @@ export function Settings() {
                 {versions.map((v) => (
                   <option key={v.id} value={v.id}>
                     {v.id}
+                    {v.coreVersion && v.coreVersion !== v.id ? `（${v.coreVersion}）` : ''}
                   </option>
                 ))}
               </select>
@@ -394,6 +461,10 @@ export function Settings() {
               开启后每个版本使用独立的游戏目录：模组、存档、配置分别存放于
               <code> versions/版本名/ </code>
               下，互不影响；关闭则共用同一套 .minecraft 数据。
+            </div>
+            <div className="field-desc">
+              以上为全局设置。需要为某个版本单独指定内存、Java、窗口大小、游戏目录时，在「版本管理」
+              中点击该版本的设置按钮，未填写的项继续沿用这里的全局设置。
             </div>
           </Section>
         </div>
@@ -593,10 +664,82 @@ export function Settings() {
             </button>
           </Section>
 
+          <Section
+            title="启动器更新"
+            icon="refresh"
+            hint={system?.appVersion ? `当前 ${system.appVersion}` : ''}
+          >
+            <Field label="更新仓库">
+              <input
+                className="input"
+                value={repoDraft}
+                placeholder="owner/repo，例如 miku823/HyperZoLancher"
+                onChange={(e) => setRepoDraft(e.target.value)}
+                onBlur={() => saveConfig({ updateRepo: repoDraft.trim() })}
+              />
+              <button
+                className="btn icon"
+                title="打开发布页"
+                onClick={() =>
+                  window.api.system.openExternal(
+                    `https://github.com/${repoDraft.trim() || 'miku823/HyperZoLancher'}/releases`,
+                  )
+                }
+              >
+                <Icon name="info" size={15} />
+              </button>
+            </Field>
+            <div className="field-desc">
+              通过该仓库的 GitHub Releases 检查新版本；便携版可一键下载并自动替换重启，留空则关闭检查。
+            </div>
+            <Field label="检查更新">
+              <button
+                className="btn sm primary"
+                disabled={updateChecking || updateInstalling}
+                onClick={checkUpdate}
+              >
+                <Icon name="refresh" size={13} className={updateChecking ? 'spin' : undefined} />
+                {updateChecking ? '检查中' : '检查更新'}
+              </button>
+              {updateInfo && updateInfo.assetUrl && (
+                <button className="btn sm" disabled={updateInstalling} onClick={installUpdate}>
+                  <Icon name="download" size={13} />
+                  下载并安装 {updateInfo.version}
+                </button>
+              )}
+              {updateInfo && !updateInfo.assetUrl && (
+                <button
+                  className="btn sm"
+                  onClick={() => window.api.system.openExternal(updateInfo.htmlUrl)}
+                >
+                  <Icon name="download" size={13} />
+                  打开发布页手动下载
+                </button>
+              )}
+            </Field>
+            {updateMessage && <div className="field-desc">{updateMessage}</div>}
+            {updateInfo && updateInfo.notes && (
+              <pre
+                className="mono muted"
+                style={{
+                  maxHeight: 120,
+                  overflow: 'auto',
+                  fontSize: 11,
+                  whiteSpace: 'pre-wrap',
+                  margin: 0,
+                }}
+              >
+                {updateInfo.notes.slice(0, 600)}
+              </pre>
+            )}
+          </Section>
+
           <Section title="关于" icon="info">
             <div className="field">
               <div className="field-label">启动器版本</div>
-              <div className="field-body muted">HyperZoLauncher 1.0.2</div>
+              <div className="field-body muted">
+                HyperZoLauncher {system?.appVersion || '1.0.3'}
+              </div>
             </div>
             <div className="field">
               <div className="field-label">运行环境</div>

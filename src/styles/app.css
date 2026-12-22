@@ -1220,13 +1220,81 @@ select.input {
 }
 
 [data-bg='true'] .content {
-  background: color-mix(in srgb, var(--bg-alt) 76%, transparent);
+  background: color-mix(in srgb, var(--bg-alt) 62%, transparent);
   backdrop-filter: blur(16px);
 }
 
+/* ============ 背景图：控件半透明，悬停还原 ============ */
+/* 开启背景图后，控件默认半透明以透出背景；鼠标悬停时恢复为不透明样式，保证阅读清晰 */
+[data-bg='true'] {
+  --glass-1: color-mix(in srgb, var(--surface) 46%, transparent);
+  --glass-2: color-mix(in srgb, var(--surface-2) 44%, transparent);
+}
+
 [data-bg='true'] .card {
-  background: color-mix(in srgb, var(--surface) 84%, transparent);
-  backdrop-filter: blur(12px);
+  background: var(--glass-1);
+  backdrop-filter: blur(10px);
+  transition: background-color 0.18s, box-shadow 0.18s, border-color 0.18s;
+}
+
+[data-bg='true'] .card:hover {
+  background-color: var(--surface);
+}
+
+[data-bg='true'] .btn:not(.primary):not(.danger):not(.ghost) {
+  background-color: var(--glass-1);
+}
+
+[data-bg='true'] .btn:not(.primary):not(.danger):not(.ghost):hover {
+  background-color: var(--surface-hover);
+}
+
+[data-bg='true'] .input {
+  background-color: var(--glass-2);
+}
+
+[data-bg='true'] .input:hover {
+  background-color: var(--surface);
+}
+
+[data-bg='true'] .row-card,
+[data-bg='true'] .quick-card {
+  background-color: var(--glass-1);
+}
+
+[data-bg='true'] .row-card:hover,
+[data-bg='true'] .quick-card:hover {
+  background-color: var(--surface);
+}
+
+[data-bg='true'] .tabs {
+  background-color: var(--glass-2);
+}
+
+[data-bg='true'] .tab.active {
+  background-color: var(--glass-1);
+}
+
+[data-bg='true'] .tab:hover {
+  background-color: var(--surface);
+}
+
+[data-bg='true'] .java-item {
+  background-color: var(--glass-2);
+}
+
+[data-bg='true'] .java-item:hover {
+  background-color: var(--surface-hover);
+}
+
+[data-bg='true'] .progress-box,
+[data-bg='true'] .chip {
+  background-color: var(--glass-2);
+}
+
+[data-bg='true'] .progress-box:hover,
+[data-bg='true'] .chip:hover {
+  background-color: var(--surface-2);
 }
 
 [data-animations='off'] *,

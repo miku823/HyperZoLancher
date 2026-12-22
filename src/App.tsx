@@ -16,8 +16,9 @@ import type { DownloadProgress } from './shared/types'
 /** 全局下载进度浮窗：切换页面或关闭下载弹窗后仍能看到实时进度 */
 function DownloadFloat({ p }: { p: DownloadProgress }) {
   const pct = downloadPercent(p)
-  const done = p.stage === 'finish'
+  const done = p.stage === 'finish' || p.stage === 'cancelled'
   const failed = p.stage === 'error'
+  const running = !done && !failed
   return (
     <div className={`download-float${done ? ' done' : ''}${failed ? ' failed' : ''}`}>
       <div className="row" style={{ gap: 8, marginBottom: 7 }}>
@@ -25,8 +26,17 @@ function DownloadFloat({ p }: { p: DownloadProgress }) {
         <span className="grow" style={{ fontSize: 12.5 }}>
           {p.message || (done ? '下载完成' : '正在下载…')}
         </span>
-        {!done && !failed && (
-          <b style={{ fontSize: 12 }}>{p.total > 0 || p.bytesTotal ? `${pct}%` : '…'}</b>
+        {running && (
+          <>
+            <b style={{ fontSize: 12 }}>{p.total > 0 || p.bytesTotal ? `${pct}%` : '…'}</b>
+            <button
+              className="btn sm"
+              title="取消当前下载"
+              onClick={() => window.api.download.cancel()}
+            >
+              取消
+            </button>
+          </>
         )}
       </div>
       <div className="progress">
@@ -35,9 +45,12 @@ function DownloadFloat({ p }: { p: DownloadProgress }) {
           style={{ width: `${pct}%` }}
         />
       </div>
-      {!done && !failed && (
+      {running && (
         <div className="row" style={{ marginTop: 6, fontSize: 11, color: 'var(--text-3)' }}>
-          <span className="grow" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <span
+            className="grow"
+            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+          >
             {p.file || ''}
           </span>
           <span>
@@ -110,11 +123,17 @@ export default function App() {
       const ok = code === 0
       useStore.getState().toast(ok ? '游戏已正常退出' : `游戏已退出（代码 ${code}）`, ok ? 'info' : 'error')
     })
+    const offUpdate = window.api.launcher.onUpdateAvailable((u) => {
+      useStore
+        .getState()
+        .toast(`发现启动器新版本 ${u.version}，可在「设置 → 启动器更新」中安装`, 'info')
+    })
     return () => {
       offLog()
       offProgress()
       offLaunch()
       offExit()
+      offUpdate()
     }
   }, [])
 

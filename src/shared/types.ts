@@ -15,6 +15,12 @@ export interface LocalVersion {
   /** 继承的父版本 ID（Forge / Fabric 等） */
   inheritsFrom?: string
   size: number
+  /**
+   * 实际游戏核心版本（原版版本号）。
+   * 版本文件夹使用自定义名称（如「我的世界生存」）时，通过安装记录、
+   * 继承关系或与本地标准版本比对解析得到；无法识别时为空字符串。
+   */
+  coreVersion?: string
 }
 
 export interface JavaInfo {
@@ -23,6 +29,29 @@ export interface JavaInfo {
   major: number
   vendor: string
   arch: string
+}
+
+/** 单个版本的独立设置：只覆盖填写过的项，其余沿用全局设置 */
+export interface VersionSettings {
+  /** 内存上限（MB），未设置时沿用全局 */
+  memoryMB?: number
+  /** 该版本使用的 Java，空字符串表示跟随全局 */
+  javaPath?: string
+  /** 该版本额外的 JVM 参数，会与全局参数合并 */
+  jvmArgs?: string
+  /** 该版本额外的游戏参数（附加在启动参数末尾） */
+  gameArgs?: string
+  gameWidth?: number
+  gameHeight?: number
+  fullscreen?: boolean
+  /** 启动后是否保留启动器窗口 */
+  keepLauncherOpen?: boolean
+  /** 该版本是否使用独立游戏目录 */
+  versionIsolation?: boolean
+  /** 启动前是否自动优化内存 */
+  autoMemoryOptimize?: boolean
+  /** 该版本独立的游戏目录，空字符串表示跟随全局 */
+  gameDir?: string
 }
 
 export interface LauncherConfig {
@@ -70,6 +99,10 @@ export interface LauncherConfig {
   authlibServer: string
   /** CurseForge API Key（无 Key 时使用公共镜像，可能受限） */
   curseforgeApiKey: string
+  /** 启动器更新仓库（owner/repo），用于检查 GitHub Releases */
+  updateRepo: string
+  /** 各版本的独立设置，key 为版本 ID */
+  versionSettings: Record<string, VersionSettings>
 }
 
 export type AccountType = 'offline' | 'microsoft' | 'authlib'
@@ -136,7 +169,9 @@ export type DownloadStage =
   | 'installer'
   | 'resource'
   | 'modpack'
+  | 'update'
   | 'finish'
+  | 'cancelled'
   | 'error'
 
 export interface DownloadProgress {
@@ -161,6 +196,20 @@ export interface RemoteVersion {
   url: string
 }
 
+/** 模组可更新的目标版本（由 Modrinth 文件哈希反查得到） */
+export interface ModUpdate {
+  projectId: string
+  versionId: string
+  /** 可更新到的版本号 */
+  versionNumber: string
+  /** 当前安装的版本号 */
+  currentVersionNumber: string
+  gameVersions: string[]
+  loaders: string[]
+  fileName: string
+  url: string
+}
+
 export interface ModFile {
   fileName: string
   path: string
@@ -169,6 +218,8 @@ export interface ModFile {
   displayName: string
   loader?: string
   version?: string
+  /** 存在该字段代表检测到可用更新 */
+  update?: ModUpdate
 }
 
 export type LogLevel = 'info' | 'warn' | 'error' | 'game'
@@ -192,6 +243,26 @@ export interface SystemInfo {
   arch: string
   cpu: string
   gameDir: string
+  /** 启动器自身版本号，例如 1.0.3 */
+  appVersion: string
+}
+
+/** 从 GitHub Releases 检测到的启动器更新 */
+export interface LauncherUpdate {
+  /** 最新版本号（去掉前缀 v），例如 1.0.4 */
+  version: string
+  /** 当前启动器版本 */
+  current: string
+  /** 发布标题 */
+  name: string
+  /** 发布说明（Markdown 原文，界面只展示纯文本摘要） */
+  notes: string
+  /** 发布页面地址 */
+  htmlUrl: string
+  /** 便携版安装包下载地址（可能为空） */
+  assetUrl?: string
+  assetName?: string
+  publishedAt: string
 }
 
 /** 可下载资源类型（对应 Modrinth 的 project_type） */

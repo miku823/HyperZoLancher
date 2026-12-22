@@ -1,7 +1,7 @@
 {
   "name": "hyperzo-launcher",
   "productName": "HyperZoLauncher",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "HyperZoLauncher - 一个 PCL 风格的 Minecraft 启动器",
   "main": "dist-electron/main.js",
   "author": "HyperZo",

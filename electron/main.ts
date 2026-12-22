@@ -7,7 +7,7 @@ import { loadConfig, saveConfig } from './core/config'
 import { ensureDir, resolveGameDir, versionsDir, LOG_DIR, APP_DIR, totalMemoryMB, freeMemoryMB } from './core/paths'
 import { scanVersions, deleteVersion } from './core/versions'
 import { detectJava, probeJava, pickJava, requiredJavaMajor } from './core/java'
-import { installVersion, installFabric, fetchRemoteManifest, fetchJson, hosts } from './core/download'
+import { installVersion, installFabric, installQuilt, fetchQuiltLoaders, fetchRemoteManifest, fetchJson, hosts } from './core/download'
 import { fetchForgeVersions, fetchNeoForgeVersions, installForge, installNeoForge } from './core/loaders'
 import { searchResources, fetchResourceVersions, downloadResourceFile } from './core/modrinth'
 import { cfSearch, cfVersions, cfDownloadResource, verifyCurseForgeApiKey } from './core/curseforge'
@@ -21,10 +21,12 @@ import { webLogin } from './core/auth/msWebLogin'
 import { friendlyAuthError } from './core/http'
 import { authlibLogin, ensureAuthlibJar, normalizeServer } from './core/auth/authlib'
 import { getSkin, uploadSkin, resetSkin, uploadOfflineAvatar } from './core/skin'
+import { beginJob, cancelJob, endJob, isCancelled } from './core/cancel'
+import { applyPortableUpdate, checkLauncherUpdate, downloadUpdate } from './core/update'
 import type { Account, ResourceSource, ResourceType } from '../src/shared/types'
-import { scanMods, toggleMod, deleteMod } from './core/mods'
+import { scanMods, toggleMod, deleteMod, checkModUpdates, updateMod } from './core/mods'
 import { log, setLogSink } from './core/log'
-import type { DownloadProgress, LaunchProgress, MemoryOptimizeResult } from '../src/shared/types'
+import type { DownloadProgress, LaunchProgress, MemoryOptimizeResult, ModUpdate } from '../src/shared/types'
 
 // 允许主进程与渲染进程手动触发 GC，配合内存优化使用
 app.commandLine.appendSwitch('js-flags', '--expose-gc')
@@ -114,12 +116,34 @@ function isModpackVersion(rootDir: string, versionId?: string) {
   return fs.existsSync(path.join(versionsDir(rootDir), versionId, 'modpack.json'))
 }
 
-/** 该版本是否使用独立游戏目录：开启版本隔离、整合包，或已存放该版本自己的模组 */
+/** 该版本是否使用独立游戏目录：整合包、版本独立设置、版本隔离开关，或已存放该版本自己的模组 */
 function versionOwnDir(rootDir: string, versionId?: string): boolean {
   if (!versionId) return false
-  if (loadConfig().versionIsolation) return true
   if (isModpackVersion(rootDir, versionId)) return true
+  const override = loadConfig().versionSettings?.[versionId]?.versionIsolation
+  if (typeof override === 'boolean') return override
+  if (loadConfig().versionIsolation) return true
   return fs.existsSync(path.join(versionsDir(rootDir), versionId, 'mods'))
+}
+
+/** 合并全局设置与版本独立设置，得到该版本实际生效的启动参数 */
+function effectiveLaunchSettings(versionId: string) {
+  const cfg = loadConfig()
+  const vs = cfg.versionSettings?.[versionId] || {}
+  return {
+    gameDir: vs.gameDir?.trim() || cfg.gameDir,
+    memoryMB: vs.memoryMB && vs.memoryMB > 0 ? vs.memoryMB : cfg.memoryMB,
+    jvmArgs: [cfg.jvmArgs, vs.jvmArgs].map((s) => (s || '').trim()).filter(Boolean).join(' '),
+    gameArgs: (vs.gameArgs || '').trim(),
+    javaPath: vs.javaPath || cfg.versionJava[versionId] || cfg.javaPath,
+    width: vs.gameWidth && vs.gameWidth > 0 ? vs.gameWidth : cfg.gameWidth,
+    height: vs.gameHeight && vs.gameHeight > 0 ? vs.gameHeight : cfg.gameHeight,
+    fullscreen: typeof vs.fullscreen === 'boolean' ? vs.fullscreen : cfg.fullscreen,
+    keepLauncherOpen:
+      typeof vs.keepLauncherOpen === 'boolean' ? vs.keepLauncherOpen : cfg.keepLauncherOpen,
+    autoMemoryOptimize:
+      typeof vs.autoMemoryOptimize === 'boolean' ? vs.autoMemoryOptimize : cfg.autoMemoryOptimize,
+  }
 }
 
 /** 为 Forge / NeoForge 安装器挑选合适的 Java */
@@ -141,9 +165,11 @@ async function resolveInstallerJava(mcVersion: string): Promise<string> {
 /** 模组 / 光影 / 材质包的安装目录（模组按安装时确认的版本目录存放） */
 function resourcesTargetDir(type: ResourceType, targetVersionId?: string): string {
   const cfg = loadConfig()
-  const root = resolveGameDir(cfg.gameDir)
   // 模组使用用户确认的版本目录，未指定时沿用当前所选版本
   const version = type === 'mod' ? targetVersionId || cfg.selectedVersion : cfg.selectedVersion
+  // 该版本如果有独立游戏目录，优先使用
+  const versionDir = version ? cfg.versionSettings?.[version]?.gameDir?.trim() : ''
+  const root = resolveGameDir(versionDir || cfg.gameDir)
   const perVersion = type === 'mod' ? !!version : versionOwnDir(root, version)
   const base = perVersion && version ? path.join(versionsDir(root), version) : root
   const sub = type === 'mod' ? 'mods' : type === 'shader' ? 'shaderpacks' : 'resourcepacks'
@@ -237,6 +263,7 @@ function registerIpc() {
       arch: os.arch(),
       cpu: os.cpus()[0]?.model?.trim() || '未知',
       gameDir: resolveGameDir(cfg.gameDir),
+      appVersion: app.getVersion(),
     }
   })
 
@@ -268,6 +295,17 @@ function registerIpc() {
     return ''
   }
 
+  /**
+   * 取消引起的失败统一返回「已取消下载」，避免界面提示成安装失败。
+   * 返回 null 表示不是取消引起的错误。
+   */
+  function cancelledResult(err: unknown): { ok: false; message: string } | null {
+    if (!isCancelled(err)) return null
+    log('info', '用户已取消下载')
+    sendProgress({ stage: 'cancelled', message: '已取消下载', current: 1, total: 1 })
+    return { ok: false, message: '已取消下载' }
+  }
+
   ipcMain.handle(
     'versions:install',
     async (
@@ -277,6 +315,7 @@ function registerIpc() {
       source: 'official' | 'bmclapi',
       name?: string,
     ) => {
+      const signal = beginJob('download')
       try {
         const root = gameDirOf(gameDir)
         const targetId = (name || '').trim() || id
@@ -291,11 +330,16 @@ function registerIpc() {
           source,
           onProgress: sendProgress,
           targetId,
+          signal,
         })
         return { ok: true, message: '安装完成', id: targetId }
       } catch (err) {
+        const cancelled = cancelledResult(err)
+        if (cancelled) return cancelled
         log('error', `安装失败：${(err as Error).message}`)
         return { ok: false, message: `安装失败：${(err as Error).message}` }
+      } finally {
+        endJob('download', signal)
       }
     },
   )
@@ -310,6 +354,7 @@ function registerIpc() {
       source: 'official' | 'bmclapi',
       name?: string,
     ) => {
+      const signal = beginJob('download')
       try {
         const root = gameDirOf(gameDir)
         const targetId = (name || '').trim() || mc
@@ -318,11 +363,15 @@ function registerIpc() {
         if (targetId !== mc && fs.existsSync(path.join(versionsDir(root), targetId))) {
           return { ok: false, message: `已存在同名版本「${targetId}」，请修改版本名称` }
         }
-        const id = await installFabric(root, mc, loader, source, sendProgress, targetId)
+        const id = await installFabric(root, mc, loader, source, sendProgress, targetId, signal)
         return { ok: true, message: '安装完成', id }
       } catch (err) {
+        const cancelled = cancelledResult(err)
+        if (cancelled) return cancelled
         log('error', `Fabric 安装失败：${(err as Error).message}`)
         return { ok: false, message: `安装失败：${(err as Error).message}` }
+      } finally {
+        endJob('download', signal)
       }
     },
   )
@@ -340,6 +389,47 @@ function registerIpc() {
       return []
     }
   })
+
+  ipcMain.handle('versions:quiltLoaders', async (_e, mc: string) => {
+    try {
+      return await fetchQuiltLoaders(mc)
+    } catch (err) {
+      log('warn', `获取 Quilt Loader 列表失败：${(err as Error).message}`)
+      return []
+    }
+  })
+
+  ipcMain.handle(
+    'versions:installQuilt',
+    async (
+      _e,
+      mc: string,
+      loader: string | undefined,
+      gameDir: string | undefined,
+      source: 'official' | 'bmclapi',
+      name?: string,
+    ) => {
+      const signal = beginJob('download')
+      try {
+        const root = gameDirOf(gameDir)
+        const targetId = (name || '').trim() || mc
+        const invalid = validateVersionName(targetId)
+        if (invalid) return { ok: false, message: invalid }
+        if (targetId !== mc && fs.existsSync(path.join(versionsDir(root), targetId))) {
+          return { ok: false, message: `已存在同名版本「${targetId}」，请修改版本名称` }
+        }
+        const id = await installQuilt(root, mc, loader, source, sendProgress, targetId, signal)
+        return { ok: true, message: '安装完成', id }
+      } catch (err) {
+        const cancelled = cancelledResult(err)
+        if (cancelled) return cancelled
+        log('error', `Quilt 安装失败：${(err as Error).message}`)
+        return { ok: false, message: `安装失败：${(err as Error).message}` }
+      } finally {
+        endJob('download', signal)
+      }
+    },
+  )
 
   ipcMain.handle('versions:forgeVersions', async (_e, mc: string) => {
     try {
@@ -369,6 +459,7 @@ function registerIpc() {
       source: 'official' | 'bmclapi',
       name?: string,
     ) => {
+      const signal = beginJob('download')
       try {
         const root = gameDirOf(gameDir)
         const targetId = (name || '').trim() || mc
@@ -386,11 +477,16 @@ function registerIpc() {
           source,
           onProgress: sendProgress,
           targetId,
+          signal,
         })
         return { ok: true, message: `Forge 安装完成：${id}`, id }
       } catch (err) {
+        const cancelled = cancelledResult(err)
+        if (cancelled) return cancelled
         log('error', `Forge 安装失败：${(err as Error).message}`)
         return { ok: false, message: `安装失败：${(err as Error).message}` }
+      } finally {
+        endJob('download', signal)
       }
     },
   )
@@ -405,6 +501,7 @@ function registerIpc() {
       source: 'official' | 'bmclapi',
       name?: string,
     ) => {
+      const signal = beginJob('download')
       try {
         const root = gameDirOf(gameDir)
         const targetId = (name || '').trim() || mc
@@ -422,11 +519,16 @@ function registerIpc() {
           source,
           onProgress: sendProgress,
           targetId,
+          signal,
         })
         return { ok: true, message: `NeoForge 安装完成：${id}`, id }
       } catch (err) {
+        const cancelled = cancelledResult(err)
+        if (cancelled) return cancelled
         log('error', `NeoForge 安装失败：${(err as Error).message}`)
         return { ok: false, message: `安装失败：${(err as Error).message}` }
+      } finally {
+        endJob('download', signal)
       }
     },
   )
@@ -495,6 +597,7 @@ function registerIpc() {
         targetVersionId?: string
       },
     ) => {
+      const signal = beginJob('download')
       try {
         const cfg = loadConfig()
         if (args.type === 'modpack') {
@@ -508,6 +611,7 @@ function registerIpc() {
                   destDir: cache,
                   gameVersion: args.gameVersion,
                   onProgress: sendProgress,
+                  signal,
                 })
               : await downloadResourceFile({
                   projectId: args.projectId,
@@ -516,6 +620,7 @@ function registerIpc() {
                   destDir: cache,
                   gameVersion: args.gameVersion,
                   onProgress: sendProgress,
+                  signal,
                 })
           const result = await importModpack({
             filePath: dl.filePath,
@@ -524,6 +629,7 @@ function registerIpc() {
             javaPath: cfg.javaPath || undefined,
             source: cfg.downloadSource,
             onProgress: sendProgress,
+            signal,
           })
           if (result.ok && result.versionId) saveConfig({ selectedVersion: result.versionId })
           return { ok: result.ok, message: result.message, id: result.versionId }
@@ -539,6 +645,7 @@ function registerIpc() {
                 gameVersion: args.gameVersion,
                 loader: args.loader,
                 onProgress: sendProgress,
+                signal,
               })
             : await downloadResourceFile({
                 projectId: args.projectId,
@@ -548,11 +655,16 @@ function registerIpc() {
                 gameVersion: args.gameVersion,
                 loader: args.loader,
                 onProgress: sendProgress,
+                signal,
               })
         return { ok: true, message: `已下载到 ${destDir}：${path.basename(filePath)}`, id: path.basename(filePath) }
       } catch (err) {
+        const cancelled = cancelledResult(err)
+        if (cancelled) return cancelled
         log('error', `资源下载失败：${(err as Error).message}`)
         return { ok: false, message: `下载失败：${(err as Error).message}` }
+      } finally {
+        endJob('download', signal)
       }
     },
   )
@@ -564,6 +676,7 @@ function registerIpc() {
       properties: ['openFile'],
     })
     if (picked.canceled || !picked.filePaths[0]) return { ok: false, message: '已取消导入' }
+    const signal = beginJob('download')
     try {
       const cfg = loadConfig()
       const result = await importModpack({
@@ -573,12 +686,17 @@ function registerIpc() {
         javaPath: cfg.javaPath || undefined,
         source: cfg.downloadSource,
         onProgress: sendProgress,
+        signal,
       })
       if (result.ok && result.versionId) saveConfig({ selectedVersion: result.versionId })
       return { ok: result.ok, message: result.message, id: result.versionId }
     } catch (err) {
+      const cancelled = cancelledResult(err)
+      if (cancelled) return cancelled
       log('error', `整合包导入失败：${(err as Error).message}`)
       return { ok: false, message: `导入失败：${(err as Error).message}` }
+    } finally {
+      endJob('download', signal)
     }
   })
 
@@ -600,26 +718,34 @@ function registerIpc() {
       return { ok: false, message }
     }
 
-    if (cfg.autoMemoryOptimize) {
+    if (cfg.autoMemoryOptimize || effectiveLaunchSettings(cfg.selectedVersion).autoMemoryOptimize) {
       sendLaunchProgress({ stage: 'prepare', message: '正在优化内存…', percent: 12 })
       const optimized = await optimizeMemory()
       log('info', `启动前内存优化：${optimized.message}`)
     }
     collectGarbage()
 
+    const effective = effectiveLaunchSettings(cfg.selectedVersion)
     sendLaunchProgress({ stage: 'prepare', message: '正在准备游戏环境…', percent: 18 })
-    const javaPath = cfg.versionJava[cfg.selectedVersion] || cfg.javaPath
-    const isolation = versionOwnDir(resolveGameDir(cfg.gameDir), cfg.selectedVersion)
+    const javaPath = effective.javaPath
+    const isolation = versionOwnDir(resolveGameDir(effective.gameDir), cfg.selectedVersion)
+    log(
+      'info',
+      `版本设置：内存 ${effective.memoryMB} MB · 窗口 ${effective.width}×${effective.height}${
+        effective.fullscreen ? '（全屏）' : ''
+      } · 隔离 ${isolation ? '开启' : '关闭'}`,
+    )
     const result = await launchGame({
       versionId: cfg.selectedVersion,
       account,
       javaPath,
-      memoryMB: cfg.memoryMB,
-      gameDir: resolveGameDir(cfg.gameDir),
-      jvmArgs: cfg.jvmArgs,
-      width: cfg.gameWidth,
-      height: cfg.gameHeight,
-      fullscreen: cfg.fullscreen,
+      memoryMB: effective.memoryMB,
+      gameDir: resolveGameDir(effective.gameDir),
+      jvmArgs: effective.jvmArgs,
+      extraGameArgs: effective.gameArgs,
+      width: effective.width,
+      height: effective.height,
+      fullscreen: effective.fullscreen,
       versionIsolation: isolation,
       onStage: (message, percent) =>
         sendLaunchProgress({ stage: 'prepare', message, percent: percent ?? 30 }),
@@ -630,7 +756,7 @@ function registerIpc() {
       return result
     }
 
-    if (cfg.keepLauncherOpen) {
+    if (effective.keepLauncherOpen) {
       sendLaunchProgress({
         stage: 'window',
         message: '游戏已启动（已设置为保留启动器窗口）',
@@ -693,6 +819,20 @@ function registerIpc() {
   })
   ipcMain.handle('mods:toggle', (_e, filePath: string, enable: boolean) => toggleMod(undefined, filePath, enable))
   ipcMain.handle('mods:remove', (_e, filePath: string) => deleteMod(filePath))
+  ipcMain.handle('mods:checkUpdates', async (_e, gameDir: string | undefined, versionId?: string) => {
+    const root = gameDirOf(gameDir)
+    const list = scanMods(root, versionId, versionOwnDir(root, versionId))
+    return checkModUpdates(list)
+  })
+  ipcMain.handle('mods:update', async (_e, filePath: string, update: ModUpdate) => {
+    const signal = beginJob('download')
+    try {
+      const result = await updateMod(filePath, update, sendProgress, signal)
+      return { ok: result === 'ok', cancelled: result === 'cancelled' }
+    } finally {
+      endJob('download', signal)
+    }
+  })
   ipcMain.handle('mods:openDir', async () => {
     const dir = resourcesTargetDir('mod')
     await shell.openPath(dir)
@@ -707,6 +847,35 @@ function registerIpc() {
 
   ipcMain.handle('system:openExternal', async (_e, url: string) => {
     if (/^https?:\/\//i.test(url)) await shell.openExternal(url)
+  })
+
+  /** 取消当前正在进行的下载 / 安装任务 */
+  ipcMain.handle('download:cancel', () => cancelJob('download') || cancelJob('update'))
+
+  /** 检查启动器更新（GitHub Releases） */
+  ipcMain.handle('launcher:checkUpdate', async () => {
+    const res = await checkLauncherUpdate(loadConfig().updateRepo)
+    if (res.update) log('info', `启动器可更新至 ${res.update.version}`)
+    return res
+  })
+
+  /** 下载并安装启动器更新：便携版由脚本在退出后替换 exe 并重启 */
+  ipcMain.handle('launcher:installUpdate', async (_e, assetUrl: string, assetName?: string) => {
+    const signal = beginJob('update')
+    try {
+      const dest = await downloadUpdate(assetUrl, assetName, sendProgress, signal)
+      applyPortableUpdate(dest)
+      // 先让界面收到「正在重启」的提示，再退出以完成替换
+      setTimeout(() => app.quit(), 800)
+      return { ok: true, message: '更新已下载，启动器即将重启完成安装' }
+    } catch (err) {
+      const cancelled = cancelledResult(err)
+      if (cancelled) return cancelled
+      log('error', `启动器更新失败：${(err as Error).message}`)
+      return { ok: false, message: `更新失败：${(err as Error).message}` }
+    } finally {
+      endJob('update', signal)
+    }
   })
 
   ipcMain.handle('appearance:pickBackground', async () => {
@@ -940,6 +1109,18 @@ if (!gotLock) {
     registerIpc()
     createWindow()
     log('info', 'PlainCraft 启动器已就绪')
+
+    // 启动后静默检查启动器更新，发现新版本时通知界面
+    setTimeout(async () => {
+      try {
+        const res = await checkLauncherUpdate(loadConfig().updateRepo)
+        if (res.ok && res.update && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('launcher:updateAvailable', res.update)
+        }
+      } catch {
+        /* 离线或仓库未发布时忽略 */
+      }
+    }, 4000)
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()

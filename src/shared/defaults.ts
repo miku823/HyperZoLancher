@@ -31,4 +31,6 @@ export const DEFAULT_CONFIG: LauncherConfig = {
   microsoftClientId: DEFAULT_MICROSOFT_CLIENT_ID,
   authlibServer: 'https://littleskin.cn/api/yggdrasil',
   curseforgeApiKey: '',
+  updateRepo: 'miku823/HyperZoLancher',
+  versionSettings: {},
 }

@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { LauncherApi } from '../src/shared/api'
-import type { DownloadProgress, LauncherConfig, LogLine } from '../src/shared/types'
+import type { DownloadProgress, LauncherConfig, LauncherUpdate, LogLine } from '../src/shared/types'
 
 const api: LauncherApi = {
   config: {
@@ -38,7 +38,10 @@ const api: LauncherApi = {
       ipcRenderer.invoke('versions:install', id, gameDir, source, name),
     installFabric: (mc, loader, gameDir, source, name) =>
       ipcRenderer.invoke('versions:installFabric', mc, loader, gameDir, source, name),
+    installQuilt: (mc, loader, gameDir, source, name) =>
+      ipcRenderer.invoke('versions:installQuilt', mc, loader, gameDir, source, name),
     fabricLoaders: (mc) => ipcRenderer.invoke('versions:fabricLoaders', mc),
+    quiltLoaders: (mc) => ipcRenderer.invoke('versions:quiltLoaders', mc),
     forgeVersions: (mc) => ipcRenderer.invoke('versions:forgeVersions', mc),
     neoforgeVersions: (mc) => ipcRenderer.invoke('versions:neoforgeVersions', mc),
     installForge: (mc, version, gameDir, source, name) =>
@@ -83,6 +86,21 @@ const api: LauncherApi = {
     toggle: (filePath, enable) => ipcRenderer.invoke('mods:toggle', filePath, enable),
     remove: (filePath) => ipcRenderer.invoke('mods:remove', filePath),
     openDir: () => ipcRenderer.invoke('mods:openDir'),
+    checkUpdates: (gameDir, versionId) => ipcRenderer.invoke('mods:checkUpdates', gameDir, versionId),
+    update: (filePath, update) => ipcRenderer.invoke('mods:update', filePath, update),
+  },
+  download: {
+    cancel: () => ipcRenderer.invoke('download:cancel'),
+  },
+  launcher: {
+    checkUpdate: () => ipcRenderer.invoke('launcher:checkUpdate'),
+    installUpdate: (assetUrl: string, assetName?: string) =>
+      ipcRenderer.invoke('launcher:installUpdate', assetUrl, assetName),
+    onUpdateAvailable: (cb: (update: LauncherUpdate) => void) => {
+      const handler = (_e: unknown, update: LauncherUpdate) => cb(update)
+      ipcRenderer.on('launcher:updateAvailable', handler)
+      return () => ipcRenderer.removeListener('launcher:updateAvailable', handler)
+    },
   },
   dialog: {
     pickJava: () => ipcRenderer.invoke('dialog:pickJava'),

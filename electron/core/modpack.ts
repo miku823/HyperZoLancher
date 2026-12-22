@@ -7,6 +7,7 @@ import { installForge, installNeoForge } from './loaders'
 import { detectJava, pickJava, requiredJavaMajor } from './java'
 import { cfFileInfo, cfDownloadHeaders } from './curseforge'
 import { log } from './log'
+import { CancelledError, isCancelled } from './cancel'
 import type { DownloadProgress, ModpackImportResult } from '../../src/shared/types'
 
 interface MrpackFile {
@@ -130,6 +131,7 @@ async function downloadPool(
   destRoot: string,
   files: MrpackFile[],
   onProgress: (p: DownloadProgress) => void,
+  signal?: AbortSignal,
 ): Promise<string[]> {
   const failures: string[] = []
   const queue = files.filter((f) => f.env?.client !== 'unsupported')
@@ -146,8 +148,9 @@ async function downloadPool(
       if (target && url) {
         if (!fs.existsSync(target)) {
           try {
-            await downloadFile(url, target, 2, 180000)
+            await downloadFile(url, target, 2, 180000, undefined, undefined, signal)
           } catch (err) {
+            if (isCancelled(err)) throw new CancelledError()
             failures.push(file.path)
             log('warn', `整合包文件下载失败：${file.path} (${(err as Error).message})`)
           }
@@ -177,6 +180,8 @@ export interface ImportModpackOptions {
   javaPath?: string
   source: Source
   onProgress: (p: DownloadProgress) => void
+  /** 取消令牌 */
+  signal?: AbortSignal
 }
 
 /** 导入整合包：支持 Modrinth 的 .mrpack 与常见目录结构的 .zip */
@@ -248,7 +253,15 @@ async function importCurseForgeZip(
   let baseVersion = mcVersion
   try {
     if (loader.type === 'fabric') {
-      baseVersion = await installFabric(gameDir, mcVersion, loader.version, opts.source, opts.onProgress)
+      baseVersion = await installFabric(
+        gameDir,
+        mcVersion,
+        loader.version,
+        opts.source,
+        opts.onProgress,
+        undefined,
+        opts.signal,
+      )
     } else if (loader.type === 'neoforge') {
       const javaPath = await resolveJavaPath(opts.javaPath, mcVersion)
       baseVersion = await installNeoForge({
@@ -258,6 +271,7 @@ async function importCurseForgeZip(
         javaPath,
         source: opts.source,
         onProgress: opts.onProgress,
+        signal: opts.signal,
       })
     } else if (loader.type === 'forge') {
       const javaPath = await resolveJavaPath(opts.javaPath, mcVersion)
@@ -268,11 +282,19 @@ async function importCurseForgeZip(
         javaPath,
         source: opts.source,
         onProgress: opts.onProgress,
+        signal: opts.signal,
       })
     } else {
-      await installVersion({ versionId: mcVersion, gameDir, source: opts.source, onProgress: opts.onProgress })
+      await installVersion({
+        versionId: mcVersion,
+        gameDir,
+        source: opts.source,
+        onProgress: opts.onProgress,
+        signal: opts.signal,
+      })
     }
   } catch (err) {
+    if (err instanceof CancelledError) throw err
     log('error', `CurseForge 整合包加载器安装失败：${(err as Error).message}`)
     return { ok: false, message: `安装整合包加载器失败：${(err as Error).message}` }
   }
@@ -305,8 +327,11 @@ async function importCurseForgeZip(
       try {
         const { url, fileName } = await cfFileInfo(item.projectID, item.fileID)
         const dest = path.join(modsDir, fileName.replace(/[\\/:*?"<>|]/g, '_'))
-        if (!fs.existsSync(dest)) await downloadFile(url, dest, 2, 300000, cfDownloadHeaders())
+        if (!fs.existsSync(dest)) {
+          await downloadFile(url, dest, 2, 300000, cfDownloadHeaders(), undefined, opts.signal)
+        }
       } catch (err) {
+        if (isCancelled(err)) throw new CancelledError()
         failures.push(`${item.projectID}/${item.fileID}`)
         log('warn', `CurseForge 整合包文件下载失败：${item.projectID}/${item.fileID} (${(err as Error).message})`)
       }
@@ -367,7 +392,15 @@ async function importMrpack(
   let baseVersion = mcVersion
   try {
     if (deps['fabric-loader']) {
-      baseVersion = await installFabric(gameDir, mcVersion, deps['fabric-loader'], opts.source, opts.onProgress)
+      baseVersion = await installFabric(
+        gameDir,
+        mcVersion,
+        deps['fabric-loader'],
+        opts.source,
+        opts.onProgress,
+        undefined,
+        opts.signal,
+      )
     } else if (deps.neoforge) {
       const javaPath = await resolveJavaPath(opts.javaPath, mcVersion)
       baseVersion = await installNeoForge({
@@ -377,6 +410,7 @@ async function importMrpack(
         javaPath,
         source: opts.source,
         onProgress: opts.onProgress,
+        signal: opts.signal,
       })
     } else if (deps.forge) {
       const javaPath = await resolveJavaPath(opts.javaPath, mcVersion)
@@ -387,13 +421,21 @@ async function importMrpack(
         javaPath,
         source: opts.source,
         onProgress: opts.onProgress,
+        signal: opts.signal,
       })
     } else if (deps.quilt) {
       return { ok: false, message: '暂不支持 Quilt 整合包，请使用 Fabric / Forge / NeoForge 整合包' }
     } else {
-      await installVersion({ versionId: mcVersion, gameDir, source: opts.source, onProgress: opts.onProgress })
+      await installVersion({
+        versionId: mcVersion,
+        gameDir,
+        source: opts.source,
+        onProgress: opts.onProgress,
+        signal: opts.signal,
+      })
     }
   } catch (err) {
+    if (err instanceof CancelledError) throw err
     log('error', `整合包加载器安装失败：${(err as Error).message}`)
     return { ok: false, message: `安装整合包加载器失败：${(err as Error).message}` }
   }
@@ -407,7 +449,7 @@ async function importMrpack(
   })
 
   // ---- 3. 下载整合包文件 ----
-  const failures = await downloadPool(versionDir, index.files || [], opts.onProgress)
+  const failures = await downloadPool(versionDir, index.files || [], opts.onProgress, opts.signal)
 
   // ---- 4. 解压 overrides ----
   const basePrefix = indexEntry.entryName.replace(/modrinth\.index\.json$/i, '')

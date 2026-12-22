@@ -20,6 +20,7 @@ import {
 } from './versions'
 import { checkRules } from './rules'
 import { log } from './log'
+import { CancelledError, throwIfCancelled } from './cancel'
 import type {
   DownloadProgress,
   DownloadStage,
@@ -47,14 +48,19 @@ export function hosts(source: Source) {
   return HOSTS[source] || HOSTS.bmclapi
 }
 
-export async function fetchJson<T>(url: string, retries = 3): Promise<T> {
+/** Quilt 官方 meta 地址（无国内镜像，始终使用官方源） */
+const QUILT_META = 'https://meta.quiltmc.org/v3'
+
+export async function fetchJson<T>(url: string, retries = 3, signal?: AbortSignal): Promise<T> {
   let lastErr: unknown
   for (let i = 0; i <= retries; i++) {
+    throwIfCancelled(signal)
     try {
-      const res = await fetch(url, { headers: { 'User-Agent': UA } })
+      const res = await fetch(url, { headers: { 'User-Agent': UA }, signal })
       if (!res.ok) throw new Error(`HTTP ${res.status} - ${url}`)
       return (await res.json()) as T
     } catch (err) {
+      throwIfCancelled(signal)
       lastErr = err
       if (i < retries) await new Promise((r) => setTimeout(r, 600 * (i + 1)))
     }
@@ -62,14 +68,16 @@ export async function fetchJson<T>(url: string, retries = 3): Promise<T> {
   throw lastErr
 }
 
-export async function fetchText(url: string, retries = 3): Promise<string> {
+export async function fetchText(url: string, retries = 3, signal?: AbortSignal): Promise<string> {
   let lastErr: unknown
   for (let i = 0; i <= retries; i++) {
+    throwIfCancelled(signal)
     try {
-      const res = await fetch(url, { headers: { 'User-Agent': UA } })
+      const res = await fetch(url, { headers: { 'User-Agent': UA }, signal })
       if (!res.ok) throw new Error(`HTTP ${res.status} - ${url}`)
       return await res.text()
     } catch (err) {
+      throwIfCancelled(signal)
       lastErr = err
       if (i < retries) await new Promise((r) => setTimeout(r, 600 * (i + 1)))
     }
@@ -84,12 +92,17 @@ export async function downloadFile(
   timeoutMs = 60000,
   extraHeaders?: Record<string, string>,
   onBytes?: (done: number, total: number, speed: number) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   ensureDir(path.dirname(dest))
   let lastErr: unknown
   for (let i = 0; i <= retries; i++) {
+    throwIfCancelled(signal)
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
+    // 用户点击取消时立即中断本次请求
+    const onAbort = () => controller.abort()
+    signal?.addEventListener('abort', onAbort)
     try {
       const res = await fetch(url, {
         headers: { 'User-Agent': UA, ...(extraHeaders || {}) },
@@ -122,9 +135,21 @@ export async function downloadFile(
         onBytes?.(done, total || done, 0)
       }
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      throwIfCancelled(signal)
       return
     } catch (err) {
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      if (signal?.aborted) {
+        // 取消时删除未下载完的文件，避免留下损坏的半成品
+        try {
+          fs.rmSync(dest, { force: true })
+        } catch {
+          /* 文件被占用时忽略 */
+        }
+        throw new CancelledError()
+      }
       lastErr = err
       if (i < retries) await new Promise((r) => setTimeout(r, 500 * (i + 1)))
     }
@@ -167,18 +192,32 @@ class ProgressReporter {
   }
 }
 
-async function runPool(tasks: Task[], limit: number, onDone: (t: Task) => void) {
+async function runPool(
+  tasks: Task[],
+  limit: number,
+  onDone: (t: Task) => void,
+  signal?: AbortSignal,
+) {
   let index = 0
+  let cancelled = false
   const workers = new Array(Math.min(limit, tasks.length || 1)).fill(0).map(async () => {
     while (true) {
+      if (signal?.aborted) {
+        cancelled = true
+        break
+      }
       const i = index++
       if (i >= tasks.length) break
       const task = tasks[i]
       try {
         if (!fs.existsSync(task.dest)) {
-          await downloadFile(task.url, task.dest)
+          await downloadFile(task.url, task.dest, 3, 60000, undefined, undefined, signal)
         }
       } catch (err) {
+        if (signal?.aborted) {
+          cancelled = true
+          break
+        }
         log('warn', `下载失败，已跳过：${task.label} (${(err as Error).message})`)
         continue
       }
@@ -186,6 +225,7 @@ async function runPool(tasks: Task[], limit: number, onDone: (t: Task) => void) 
     }
   })
   await Promise.all(workers)
+  if (cancelled || signal?.aborted) throw new CancelledError()
 }
 
 export async function fetchRemoteManifest(source: Source): Promise<RemoteVersion[]> {
@@ -199,6 +239,7 @@ export async function ensureVersionJson(
   id: string,
   source: Source,
   onProgress: (p: DownloadProgress) => void,
+  signal?: AbortSignal,
 ): Promise<RawVersionJson> {
   const existing = resolveVersionJson(gameDir, id)
   if (existing) return existing.json
@@ -211,13 +252,15 @@ export async function ensureVersionJson(
   } else {
     const manifest = await fetchJson<{ versions: Array<{ id: string; url: string }> }>(
       hosts('official').manifest,
+      3,
+      signal,
     )
     const entry = manifest.versions.find((v) => v.id === id)
     if (!entry) throw new Error(`官方源中未找到版本 ${id}`)
     url = entry.url
   }
 
-  const json = await fetchJson<RawVersionJson>(url)
+  const json = await fetchJson<RawVersionJson>(url, 3, signal)
   const dir = ensureDir(path.join(versionsDir(gameDir), id))
   fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify(json, null, 2), 'utf-8')
   return resolveVersionJson(gameDir, id)!.json
@@ -230,32 +273,56 @@ export interface InstallOptions {
   onProgress: (p: DownloadProgress) => void
   /** 自定义版本名称（版本文件夹名），默认使用原版版本号 */
   targetId?: string
+  /** 取消令牌：用户在界面点击「取消」时中断安装 */
+  signal?: AbortSignal
 }
 
 /** 完整安装一个原版版本 */
 export async function installVersion(opts: InstallOptions): Promise<void> {
   const gameDir = resolveGameDir(opts.gameDir)
-  const { versionId, source, onProgress } = opts
-  const h = hosts(source)
+  const versionId = opts.versionId
   const targetId = (opts.targetId || '').trim() || versionId
-
   const srcDir = path.join(versionsDir(gameDir), versionId)
+  const targetDir = path.join(versionsDir(gameDir), targetId)
   const srcExisted = fs.existsSync(srcDir)
-  const merged = await ensureVersionJson(gameDir, versionId, source, onProgress)
+  const targetExisted = fs.existsSync(targetDir)
+  try {
+    await installVersionCore({ ...opts, gameDir, versionId, targetId })
+  } catch (err) {
+    if (err instanceof CancelledError) {
+      // 取消后清理本次新建的版本目录，避免留下无法启动的半成品
+      if (!srcExisted) fs.rmSync(srcDir, { recursive: true, force: true })
+      if (targetId !== versionId && !targetExisted) {
+        fs.rmSync(targetDir, { recursive: true, force: true })
+      }
+    }
+    throw err
+  }
+}
+
+async function installVersionCore(
+  opts: InstallOptions & { gameDir: string; targetId: string },
+): Promise<void> {
+  const { gameDir, versionId, targetId, source, onProgress, signal } = opts
+  const h = hosts(source)
+  const srcExisted = fs.existsSync(path.join(versionsDir(gameDir), versionId))
+  const merged = await ensureVersionJson(gameDir, versionId, source, onProgress, signal)
+  throwIfCancelled(signal)
 
   let verDir: string
   if (targetId !== versionId) {
-    // 自定义名称：把版本信息写到新名称的文件夹里
+    // 自定义名称：把版本信息写到新名称的文件夹里，并记录真实游戏核心版本
     verDir = ensureDir(path.join(versionsDir(gameDir), targetId))
     fs.writeFileSync(
       path.join(verDir, `${targetId}.json`),
-      JSON.stringify({ ...merged, id: targetId }, null, 2),
+      JSON.stringify({ ...merged, id: targetId, hyperzoCore: versionId }, null, 2),
       'utf-8',
     )
     // 清理仅为获取版本信息而创建的临时原版目录，避免出现重复条目
+    const srcDir = path.join(versionsDir(gameDir), versionId)
     if (!srcExisted && fs.existsSync(srcDir)) fs.rmSync(srcDir, { recursive: true, force: true })
   } else {
-    verDir = ensureDir(srcDir)
+    verDir = ensureDir(path.join(versionsDir(gameDir), versionId))
   }
   const libRoot = ensureDir(librariesDir(gameDir))
 
@@ -264,20 +331,29 @@ export async function installVersion(opts: InstallOptions): Promise<void> {
   const jarPath = path.join(verDir, `${targetId}.jar`)
   if (client?.url && !fs.existsSync(jarPath)) {
     onProgress({ stage: 'client', message: '下载客户端主文件…', current: 0, total: 1 })
-    await downloadFile(client.url, jarPath, 3, 300000, undefined, (done, total, speed) => {
-      onProgress({
-        stage: 'client',
-        message: '下载客户端主文件…',
-        current: 0,
-        total: 1,
-        bytesDone: done,
-        bytesTotal: total,
-        speed,
-        file: `${targetId}.jar`,
-      })
-    })
+    await downloadFile(
+      client.url,
+      jarPath,
+      3,
+      300000,
+      undefined,
+      (done, total, speed) => {
+        onProgress({
+          stage: 'client',
+          message: '下载客户端主文件…',
+          current: 0,
+          total: 1,
+          bytesDone: done,
+          bytesTotal: total,
+          speed,
+          file: `${targetId}.jar`,
+        })
+      },
+      signal,
+    )
     onProgress({ stage: 'client', message: '下载客户端主文件…', current: 1, total: 1 })
   }
+  throwIfCancelled(signal)
 
   // ---- 2. 依赖库 ----
   const libTasks: Task[] = []
@@ -324,8 +400,9 @@ export async function installVersion(opts: InstallOptions): Promise<void> {
   const libReporter = new ProgressReporter('libraries', onProgress, '下载依赖库…')
   libReporter.setTotal(libTasks.length + nativeList.length)
   if (libTasks.length + nativeList.length > 0) libReporter.tick(undefined, true)
-  await runPool(libTasks, 16, (t) => libReporter.tick(t.label))
-  await runPool(nativeList as Task[], 8, (t) => libReporter.tick(t.label))
+  await runPool(libTasks, 16, (t) => libReporter.tick(t.label), signal)
+  await runPool(nativeList as Task[], 8, (t) => libReporter.tick(t.label), signal)
+  throwIfCancelled(signal)
 
   // ---- 3. natives 解压 ----
   const nativesOut = ensureDir(path.join(verDir, 'natives'))
@@ -357,7 +434,7 @@ export async function installVersion(opts: InstallOptions): Promise<void> {
     const idxPath = path.join(idxDir, `${idx.id}.json`)
     onProgress({ stage: 'assets', message: '下载资源索引…', current: 0, total: 1 })
     if (!fs.existsSync(idxPath) && idx.url) {
-      await downloadFile(idx.url, idxPath)
+      await downloadFile(idx.url, idxPath, 3, 60000, undefined, undefined, signal)
     }
     if (fs.existsSync(idxPath)) {
       const index = JSON.parse(fs.readFileSync(idxPath, 'utf-8')) as {
@@ -376,12 +453,108 @@ export async function installVersion(opts: InstallOptions): Promise<void> {
       const reporter = new ProgressReporter('assets', onProgress, '下载游戏资源…')
       reporter.setTotal(tasks.length)
       reporter.tick(undefined, true)
-      await runPool(tasks, 32, (t) => reporter.tick(t.label))
+      await runPool(tasks, 32, (t) => reporter.tick(t.label), signal)
     }
   }
 
   onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
   log('info', `版本 ${versionId} 安装完成`)
+}
+
+/** 安装 Fabric / Quilt：直接拿官方 meta 给出的 profile json（两者结构一致） */
+async function installLoomLoader(opts: {
+  gameDir: string
+  mcVersion: string
+  loaderVersion?: string
+  metaBase: string
+  label: string
+  loaderName: 'fabric' | 'quilt'
+  source: Source
+  onProgress: (p: DownloadProgress) => void
+  targetId?: string
+  signal?: AbortSignal
+}): Promise<string> {
+  const { gameDir, mcVersion, source, onProgress, label, metaBase, signal } = opts
+  let loader = opts.loaderVersion
+  if (!loader) {
+    const loaders = await fetchJson<Array<{ loader: { version: string; stable?: boolean } }>>(
+      `${metaBase}/versions/loader/${mcVersion}`,
+      3,
+      signal,
+    )
+    const stable =
+      loaders.find((l) => l.loader.stable || !/-(beta|rc|pre|alpha)/i.test(l.loader.version)) ||
+      loaders[0]
+    loader = stable.loader.version
+  }
+  onProgress({ stage: 'manifest', message: `获取 ${label} 安装信息…`, current: 0, total: 1 })
+  const profile = await fetchJson<RawVersionJson>(
+    `${metaBase}/versions/loader/${mcVersion}/${loader}/profile/json`,
+    3,
+    signal,
+  )
+  const id = profile.id || `${opts.loaderName}-loader-${loader}-${mcVersion}`
+
+  // 先确保原版父版本已安装
+  await ensureVanillaForParent(gameDir, mcVersion, source, onProgress, signal)
+  const target = (opts.targetId || '').trim() || mcVersion
+  const targetExisted = fs.existsSync(path.join(versionsDir(gameDir), target))
+  const dir = ensureDir(path.join(versionsDir(gameDir), id))
+  try {
+    if (target !== mcVersion) {
+      // 自定义名称：在该名称下准备完整的原版核心（json + 客户端 jar）
+      await installVersion({ versionId: mcVersion, gameDir, source, onProgress, targetId: target, signal })
+    }
+
+    fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify(profile, null, 2), 'utf-8')
+
+    // 下载加载器自己的库
+    const libRoot = ensureDir(librariesDir(gameDir))
+    const tasks: Task[] = []
+    for (const lib of profile.libraries || []) {
+      if (!checkRules(lib.rules)) continue
+      const artifact = lib.downloads?.artifact
+      const name: string = lib.name
+      if (artifact?.url) {
+        tasks.push({ url: artifact.url, dest: path.join(libRoot, artifact.path || mavenToPath(name)), label: name })
+      } else if (lib.url) {
+        const rel = mavenToPath(name)
+        tasks.push({ url: `${lib.url}${rel}`, dest: path.join(libRoot, rel), label: name })
+      }
+    }
+    const reporter = new ProgressReporter('libraries', onProgress, `下载 ${label} 依赖…`)
+    reporter.setTotal(tasks.length)
+    reporter.tick(undefined, true)
+    await runPool(tasks, 16, (t) => reporter.tick(t.label), signal)
+
+    // 加载器与游戏核心同目录：把合并后的版本信息写回 versions/<target>/<target>.json
+    const resolved = resolveVersionJson(gameDir, id)
+    if (!resolved) throw new Error(`未能读取 ${label} 版本信息`)
+    const merged: Record<string, any> = { ...resolved.json, id: target }
+    delete merged.inheritsFrom
+    // 自定义名称时记录真实游戏核心版本，便于启动器识别与模组匹配
+    if (target !== mcVersion) merged.hyperzoCore = mcVersion
+    fs.writeFileSync(versionJsonPath(gameDir, target), JSON.stringify(merged, null, 2), 'utf-8')
+    writeLoaderSidecar(gameDir, target, { loader: opts.loaderName, version: loader, json: merged })
+  } catch (err) {
+    if (err instanceof CancelledError) {
+      // 取消时清理本次新建的加载器目录与目标版本目录
+      if (id !== target) fs.rmSync(dir, { recursive: true, force: true })
+      if (target !== mcVersion && !targetExisted) {
+        fs.rmSync(path.join(versionsDir(gameDir), target), { recursive: true, force: true })
+      }
+    } else if (id !== target) {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+    throw err
+  }
+  if (id !== target) fs.rmSync(dir, { recursive: true, force: true })
+  const check = selfCheckVersion(gameDir, target)
+  log(check.ok ? 'info' : 'warn', `加载器自检：${check.message}`)
+  log('info', `${label} ${loader} 已合并到版本 ${target}（加载器与游戏核心同目录）`)
+
+  onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
+  return target
 }
 
 /** 安装 Fabric：直接拿官方 meta 给出的 profile json */
@@ -392,65 +565,57 @@ export async function installFabric(
   source: Source,
   onProgress: (p: DownloadProgress) => void,
   targetId?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
-  const gameDir = resolveGameDir(gameDirInput)
-  const meta = hosts(source).fabricMeta
-  let loader = loaderVersion
-  if (!loader) {
-    const loaders = await fetchJson<Array<{ loader: { version: string; stable: boolean } }>>(
-      `${meta}/versions/loader/${mcVersion}`,
-    )
-    const stable = loaders.find((l) => l.loader.stable) || loaders[0]
-    loader = stable.loader.version
-  }
-  onProgress({ stage: 'manifest', message: '获取 Fabric 安装信息…', current: 0, total: 1 })
-  const profile = await fetchJson<RawVersionJson>(`${meta}/versions/loader/${mcVersion}/${loader}/profile/json`)
-  const id = profile.id || `fabric-loader-${loader}-${mcVersion}`
+  return installLoomLoader({
+    gameDir: resolveGameDir(gameDirInput),
+    mcVersion,
+    loaderVersion,
+    metaBase: hosts(source).fabricMeta,
+    label: 'Fabric',
+    loaderName: 'fabric',
+    source,
+    onProgress,
+    targetId,
+    signal,
+  })
+}
 
-  // 先确保原版父版本已安装
-  await ensureVanillaForParent(gameDir, mcVersion, source, onProgress)
-  const target = (targetId || '').trim() || mcVersion
-  if (target !== mcVersion) {
-    // 自定义名称：在该名称下准备完整的原版核心（json + 客户端 jar）
-    await installVersion({ versionId: mcVersion, gameDir, source, onProgress, targetId: target })
-  }
+/** 安装 Quilt：meta 结构与 Fabric 一致，同样使用 profile json + 合并进核心目录 */
+export async function installQuilt(
+  gameDirInput: string | undefined,
+  mcVersion: string,
+  loaderVersion: string | undefined,
+  source: Source,
+  onProgress: (p: DownloadProgress) => void,
+  targetId?: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  return installLoomLoader({
+    gameDir: resolveGameDir(gameDirInput),
+    mcVersion,
+    loaderVersion,
+    metaBase: QUILT_META,
+    label: 'Quilt',
+    loaderName: 'quilt',
+    source,
+    onProgress,
+    targetId,
+    signal,
+  })
+}
 
-  const dir = ensureDir(path.join(versionsDir(gameDir), id))
-  fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify(profile, null, 2), 'utf-8')
-
-  // 下载 Fabric 自己的库
-  const libRoot = ensureDir(librariesDir(gameDir))
-  const tasks: Task[] = []
-  for (const lib of profile.libraries || []) {
-    if (!checkRules(lib.rules)) continue
-    const artifact = lib.downloads?.artifact
-    const name: string = lib.name
-    if (artifact?.url) {
-      tasks.push({ url: artifact.url, dest: path.join(libRoot, artifact.path || mavenToPath(name)), label: name })
-    } else if (lib.url) {
-      const rel = mavenToPath(name)
-      tasks.push({ url: `${lib.url}${rel}`, dest: path.join(libRoot, rel), label: name })
-    }
-  }
-  const reporter = new ProgressReporter('libraries', onProgress, '下载 Fabric 依赖…')
-  reporter.setTotal(tasks.length)
-  reporter.tick(undefined, true)
-  await runPool(tasks, 16, (t) => reporter.tick(t.label))
-
-  // 加载器与游戏核心同目录：把合并后的版本信息写回 versions/<target>/<target>.json
-  const resolved = resolveVersionJson(gameDir, id)
-  if (!resolved) throw new Error('未能读取 Fabric 版本信息')
-  const merged: Record<string, any> = { ...resolved.json, id: target }
-  delete merged.inheritsFrom
-  fs.writeFileSync(versionJsonPath(gameDir, target), JSON.stringify(merged, null, 2), 'utf-8')
-  writeLoaderSidecar(gameDir, target, { loader: 'fabric', version: loader, json: merged })
-  if (id !== target) fs.rmSync(dir, { recursive: true, force: true })
-  const check = selfCheckVersion(gameDir, target)
-  log(check.ok ? 'info' : 'warn', `加载器自检：${check.message}`)
-  log('info', `Fabric ${loader} 已合并到版本 ${target}（加载器与游戏核心同目录）`)
-
-  onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
-  return target
+/** 查询 Quilt Loader 版本列表（稳定版排前面，测试版同样可选） */
+export async function fetchQuiltLoaders(mc: string): Promise<Array<{ version: string; stable: boolean }>> {
+  const data = await fetchJson<Array<{ loader: { version: string } }>>(
+    `${QUILT_META}/versions/loader/${mc}`,
+  )
+  return data
+    .map((d) => ({
+      version: d.loader.version,
+      stable: !/-(beta|rc|pre|alpha)/i.test(d.loader.version),
+    }))
+    .sort((a, b) => Number(b.stable) - Number(a.stable) || b.version.localeCompare(a.version))
 }
 
 export async function ensureVanillaForParent(
@@ -458,8 +623,9 @@ export async function ensureVanillaForParent(
   mcVersion: string,
   source: Source,
   onProgress: (p: DownloadProgress) => void,
+  signal?: AbortSignal,
 ) {
   const existing = resolveVersionJson(gameDir, mcVersion)
   if (existing) return
-  await installVersion({ versionId: mcVersion, gameDir, source, onProgress })
+  await installVersion({ versionId: mcVersion, gameDir, source, onProgress, signal })
 }

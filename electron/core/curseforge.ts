@@ -14,8 +14,12 @@ import type {
 } from '../../src/shared/types'
 
 const OFFICIAL_API = 'https://api.curseforge.com/v1'
-/** 无 API Key 时使用的公共只读镜像（与官方 v1 结构一致） */
-const MIRROR_API = 'https://api.curse.tools/v1/cf'
+/** 无 API Key 时使用的公共只读代理（结构与官方 v1 一致），按顺序尝试 */
+const MIRROR_APIS = [
+  // 社区 MCIM 代理，PCL 新版同样使用这类服务
+  'https://mod.mcimirror.top/curseforge/v1',
+  'https://api.curse.tools/v1/cf',
+]
 const UA = 'HyperZoLauncher/1.0.0 (Minecraft Launcher; local desktop app)'
 
 const CLASS_IDS: Record<ResourceType, number> = {
@@ -58,10 +62,10 @@ interface CfFile {
   isAvailable?: boolean
 }
 
-function apiConfig(): { base: string; key: string } {
+function apiConfig(): { bases: string[]; key: string } {
   const cfg = loadConfig()
   const key = (cfg.curseforgeApiKey || process.env.CURSEFORGE_API_KEY || '').trim()
-  return key ? { base: OFFICIAL_API, key } : { base: MIRROR_API, key: '' }
+  return key ? { bases: [OFFICIAL_API], key } : { bases: MIRROR_APIS, key: '' }
 }
 
 export function cfDownloadHeaders(): Record<string, string> {
@@ -70,24 +74,38 @@ export function cfDownloadHeaders(): Record<string, string> {
 }
 
 async function apiFull<T>(pathAndQuery: string): Promise<{ data: T; pagination?: { totalCount: number } }> {
-  const { base, key } = apiConfig()
-  const res = await httpFetch(base + pathAndQuery, {
-    headers: {
-      Accept: 'application/json',
-      'User-Agent': UA,
-      ...(key ? { 'x-api-key': key } : {}),
-    },
-  })
-  if (!res.ok) {
+  const { bases, key } = apiConfig()
+  let lastErr: unknown = null
+  for (const base of bases) {
+    let res: Response
+    try {
+      res = await httpFetch(base + pathAndQuery, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': UA,
+          ...(key ? { 'x-api-key': key } : {}),
+        },
+      })
+    } catch (err) {
+      lastErr = err
+      log('warn', `CurseForge 接口不可达（${base}）：${(err as Error).message}`)
+      continue
+    }
+    if (res.ok) {
+      return (await res.json()) as { data: T; pagination?: { totalCount: number } }
+    }
     if (res.status === 403) {
-      throw new Error(
+      lastErr = new Error(
         'CurseForge 拒绝访问：请在「设置 → 下载设置」填写 CurseForge API Key（可在 console.curseforge.com 免费申请），或稍后再试。',
       )
+    } else if (res.status === 429) {
+      lastErr = new Error('CurseForge 请求过于频繁，请稍后再试。')
+    } else {
+      lastErr = new Error(`CurseForge 请求失败：HTTP ${res.status}`)
     }
-    if (res.status === 429) throw new Error('CurseForge 请求过于频繁，请稍后再试。')
-    throw new Error(`CurseForge 请求失败：HTTP ${res.status}`)
+    log('warn', `CurseForge 接口返回 ${res.status}（${base}），尝试下一个地址`)
   }
-  return (await res.json()) as { data: T; pagination?: { totalCount: number } }
+  throw lastErr instanceof Error ? lastErr : new Error('CurseForge 请求失败')
 }
 
 async function api<T>(pathAndQuery: string): Promise<T> {
@@ -222,6 +240,7 @@ export async function cfDownloadResource(opts: {
   gameVersion?: string
   loader?: string
   onProgress: (p: DownloadProgress) => void
+  signal?: AbortSignal
 }): Promise<{ filePath: string; version: ResourceVersion }> {
   let target: ResourceVersion | undefined
   if (opts.versionId) {
@@ -255,7 +274,7 @@ export async function cfDownloadResource(opts: {
     file: fileName,
   })
   try {
-    await downloadFile(url, dest, 3, 300000, cfDownloadHeaders())
+    await downloadFile(url, dest, 3, 300000, cfDownloadHeaders(), undefined, opts.signal)
   } catch (err) {
     const msg = (err as Error).message || ''
     if (/40[13]/.test(msg)) {

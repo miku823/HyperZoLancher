@@ -147,6 +147,7 @@ export async function downloadResourceFile(opts: {
   gameVersion?: string
   loader?: string
   onProgress: (p: DownloadProgress) => void
+  signal?: AbortSignal
 }): Promise<{ filePath: string; version: ResourceVersion }> {
   let version: ResourceVersion | undefined
   if (opts.versionId) {
@@ -173,7 +174,7 @@ export async function downloadResourceFile(opts: {
     total: 1,
     file: file.filename,
   })
-  await downloadFile(file.url, dest, 3, 300000)
+  await downloadFile(file.url, dest, 3, 300000, undefined, undefined, opts.signal)
   opts.onProgress({
     stage: 'resource',
     message: `已下载 ${file.filename}`,

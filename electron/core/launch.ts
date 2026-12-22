@@ -39,6 +39,8 @@ export interface LaunchOptions {
   fullscreen: boolean
   /** 版本隔离：游戏目录切换到 versions/<版本名>/ */
   versionIsolation?: boolean
+  /** 版本独立设置中的额外游戏参数（空格分隔） */
+  extraGameArgs?: string
   /** 启动阶段回调，用于向界面报告实时进度 */
   onStage?: (message: string, percent?: number) => void
 }
@@ -311,6 +313,12 @@ export async function launchGame(opts: LaunchOptions): Promise<LaunchResult> {
   })
 
   const args = [...built.javaArgs, built.mainClass, ...built.gameArgs]
+  // 版本独立设置中的自定义游戏参数
+  const extra = (opts.extraGameArgs || '')
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (extra.length) args.push(...extra)
   log('info', `JVM 参数: ${built.javaArgs.join(' ')}`)
   log('info', `主类: ${built.mainClass}`)
   log('info', `游戏参数: ${built.gameArgs.join(' ')}`)

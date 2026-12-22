@@ -2,7 +2,13 @@ import { useEffect, useMemo, useState } from 'react'
 import { Icon } from '../components/icons'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL, LOADER_SHORT, TYPE_LABEL, formatDate, downloadPercent, downloadDetail, formatBytes } from '../utils/format'
-import type { DownloadProgress, RemoteVersion, ResourceVersion } from '../shared/types'
+import type {
+  DownloadProgress,
+  LocalVersion,
+  RemoteVersion,
+  ResourceVersion,
+  VersionSettings,
+} from '../shared/types'
 
 const STAGE_LABEL: Record<string, string> = {
   prepare: '准备中',
@@ -14,12 +20,15 @@ const STAGE_LABEL: Record<string, string> = {
   installer: '运行安装器',
   resource: '下载资源',
   modpack: '导入整合包',
+  update: '下载更新',
   finish: '完成',
+  cancelled: '已取消',
   error: '出错',
 }
 
 function ProgressBar({ p }: { p: DownloadProgress }) {
   const pct = downloadPercent(p)
+  const done = p.stage === 'finish' || p.stage === 'error' || p.stage === 'cancelled'
   return (
     <div className="progress-box">
       <div className="progress-meta">
@@ -30,6 +39,11 @@ function ProgressBar({ p }: { p: DownloadProgress }) {
           {downloadDetail(p)}
           {p.total > 0 || p.bytesTotal ? ` · ${pct}%` : ''}
         </span>
+        {!done && (
+          <button className="btn sm" title="取消下载" onClick={() => window.api.download.cancel()}>
+            取消
+          </button>
+        )}
       </div>
       <div className="progress">
         <div
@@ -51,6 +65,7 @@ export function Versions() {
 
   const [installOpen, setInstallOpen] = useState(false)
   const [removing, setRemoving] = useState('')
+  const [settingVersion, setSettingVersion] = useState<LocalVersion | null>(null)
 
   async function handleRemove(id: string) {
     if (!window.confirm(`确定要删除版本「${id}」吗？\n该操作会删除整个版本文件夹，且无法恢复。`)) return
@@ -123,6 +138,11 @@ export function Versions() {
                   <div className="row-name">
                     {v.id}
                     {active && <span className="tag primary">当前</span>}
+                    {v.coreVersion && v.coreVersion !== v.id && (
+                      <span className="tag" title="该版本实际使用的游戏核心版本">
+                        核心 {v.coreVersion}
+                      </span>
+                    )}
                     {!v.hasJar && <span className="tag red">缺主文件</span>}
                   </div>
                   <div className="row-meta">
@@ -140,6 +160,16 @@ export function Versions() {
                   </div>
                 </div>
                 <div className="row-actions">
+                  <button
+                    className="btn sm icon"
+                    title="版本设置"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setSettingVersion(v)
+                    }}
+                  >
+                    <Icon name="settings" size={14} />
+                  </button>
                   <button
                     className="btn sm icon"
                     title="打开版本文件夹"
@@ -169,7 +199,415 @@ export function Versions() {
       )}
 
       {installOpen && <InstallModal onClose={() => setInstallOpen(false)} />}
+      {settingVersion && (
+        <VersionSettingsModal version={settingVersion} onClose={() => setSettingVersion(null)} />
+      )}
     </div>
+  )
+}
+
+type Tri = 'global' | 'on' | 'off'
+
+function triOf(v: boolean | undefined): Tri {
+  return v === undefined ? 'global' : v ? 'on' : 'off'
+}
+
+function triToBool(v: Tri): boolean | undefined {
+  return v === 'global' ? undefined : v === 'on'
+}
+
+/** 三态设置行：跟随全局 / 开启 / 关闭 */
+function TriField({
+  label,
+  value,
+  globalText,
+  onChange,
+  desc,
+}: {
+  label: string
+  value: Tri
+  globalText: string
+  onChange: (v: Tri) => void
+  desc?: string
+}) {
+  return (
+    <div className="field">
+      <div className="field-label">{label}</div>
+      <div className="field-body">
+        <select className="input" value={value} onChange={(e) => onChange(e.target.value as Tri)}>
+          <option value="global">跟随全局（{globalText}）</option>
+          <option value="on">开启</option>
+          <option value="off">关闭</option>
+        </select>
+        {desc && <span className="field-desc">{desc}</span>}
+      </div>
+    </div>
+  )
+}
+
+/** 版本独立设置：只覆盖填写过的项，其余沿用全局设置 */
+function VersionSettingsModal({ version, onClose }: { version: LocalVersion; onClose: () => void }) {
+  const config = useStore((s) => s.config)
+  const javas = useStore((s) => s.javas)
+  const saveConfig = useStore((s) => s.saveConfig)
+  const toast = useStore((s) => s.toast)
+
+  const saved: VersionSettings = config.versionSettings[version.id] || {}
+  const [memory, setMemory] = useState(saved.memoryMB ? String(saved.memoryMB) : '')
+  const [javaPath, setJavaPath] = useState(saved.javaPath || '')
+  const [jvmArgs, setJvmArgs] = useState(saved.jvmArgs || '')
+  const [gameArgs, setGameArgs] = useState(saved.gameArgs || '')
+  const [gameDir, setGameDir] = useState(saved.gameDir || '')
+  const [width, setWidth] = useState(saved.gameWidth ? String(saved.gameWidth) : '')
+  const [height, setHeight] = useState(saved.gameHeight ? String(saved.gameHeight) : '')
+  const [fullscreen, setFullscreen] = useState<Tri>(triOf(saved.fullscreen))
+  const [keepOpen, setKeepOpen] = useState<Tri>(triOf(saved.keepLauncherOpen))
+  const [isolation, setIsolation] = useState<Tri>(triOf(saved.versionIsolation))
+  const [autoOptimize, setAutoOptimize] = useState<Tri>(triOf(saved.autoMemoryOptimize))
+
+  async function pickDir() {
+    const dir = await window.api.dialog.pickDir()
+    if (dir) setGameDir(dir)
+  }
+
+  async function handleSave() {
+    const next: VersionSettings = {}
+    const mem = parseInt(memory, 10)
+    if (mem > 0) next.memoryMB = mem
+    if (javaPath) next.javaPath = javaPath
+    if (jvmArgs.trim()) next.jvmArgs = jvmArgs.trim()
+    if (gameArgs.trim()) next.gameArgs = gameArgs.trim()
+    if (gameDir.trim()) next.gameDir = gameDir.trim()
+    const w = parseInt(width, 10)
+    const h = parseInt(height, 10)
+    if (w > 0) next.gameWidth = w
+    if (h > 0) next.gameHeight = h
+    const fs = triToBool(fullscreen)
+    if (fs !== undefined) next.fullscreen = fs
+    const keep = triToBool(keepOpen)
+    if (keep !== undefined) next.keepLauncherOpen = keep
+    const iso = triToBool(isolation)
+    if (iso !== undefined) next.versionIsolation = iso
+    const opt = triToBool(autoOptimize)
+    if (opt !== undefined) next.autoMemoryOptimize = opt
+
+    await saveConfig({ versionSettings: { ...config.versionSettings, [version.id]: next } })
+    toast(`已保存版本「${version.id}」的独立设置`, 'success')
+    onClose()
+  }
+
+  async function handleReset() {
+    const map = { ...config.versionSettings }
+    delete map[version.id]
+    await saveConfig({ versionSettings: map })
+    toast(`版本「${version.id}」已恢复为全局设置`, 'success')
+    onClose()
+  }
+
+  return (
+    <div className="mask" onClick={onClose}>
+      <div className="modal" style={{ maxWidth: 620 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <Icon name="settings" size={17} />
+          <div className="modal-title">版本设置 · {version.id}</div>
+          <div style={{ flex: 1 }} />
+          <button className="btn sm icon ghost" onClick={onClose}>
+            <Icon name="x" size={15} />
+          </button>
+        </div>
+
+        <div className="modal-body">
+          <div className="field-desc" style={{ marginBottom: 8 }}>
+            内存、Java、窗口等设置只对当前版本生效；留空的项与「跟随全局」的开关继续使用全局设置。
+          </div>
+
+          <div className="field">
+            <div className="field-label">内存上限</div>
+            <div className="field-body">
+              <input
+                className="input"
+                style={{ width: 110 }}
+                value={memory}
+                placeholder={`跟随全局（${config.memoryMB}）`}
+                onChange={(e) => setMemory(e.target.value.replace(/\D/g, ''))}
+              />
+              <span className="muted">MB</span>
+            </div>
+          </div>
+
+          <div className="field">
+            <div className="field-label">Java 路径</div>
+            <div className="field-body">
+              <select
+                className="input"
+                value={javaPath}
+                onChange={(e) => setJavaPath(e.target.value)}
+              >
+                <option value="">跟随全局（自动按版本匹配）</option>
+                {javaPath && !javas.some((j) => j.path === javaPath) && (
+                  <option value={javaPath}>已保存的 Java · {javaPath}</option>
+                )}
+                {javas.map((j) => (
+                  <option key={j.path} value={j.path}>
+                    Java {j.major} · {j.vendor}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="field">
+            <div className="field-label">JVM 参数</div>
+            <div className="field-body">
+              <input
+                className="input"
+                value={jvmArgs}
+                placeholder={config.jvmArgs ? `跟随全局：${config.jvmArgs}` : '跟随全局（无）'}
+                onChange={(e) => setJvmArgs(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="field-desc" style={{ marginBottom: 6 }}>
+            版本参数会追加在全局 JVM 参数之后，可填写 <code>-XX:+UseG1GC</code> 等优化参数。
+          </div>
+
+          <div className="field">
+            <div className="field-label">附加游戏参数</div>
+            <div className="field-body">
+              <input
+                className="input"
+                value={gameArgs}
+                placeholder="跟随全局（无），例如 --server example.com"
+                onChange={(e) => setGameArgs(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="field">
+            <div className="field-label">游戏目录</div>
+            <div className="field-body">
+              <input
+                className="input"
+                value={gameDir}
+                placeholder={`跟随全局（${config.gameDir || '.minecraft'}）`}
+                onChange={(e) => setGameDir(e.target.value)}
+              />
+              <button className="btn icon" title="选择目录" onClick={pickDir}>
+                <Icon name="folder" size={15} />
+              </button>
+              {gameDir && (
+                <button className="btn sm" onClick={() => setGameDir('')}>
+                  跟随全局
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="field">
+            <div className="field-label">窗口大小</div>
+            <div className="field-body">
+              <input
+                className="input"
+                style={{ width: 78 }}
+                value={width}
+                placeholder={String(config.gameWidth)}
+                onChange={(e) => setWidth(e.target.value.replace(/\D/g, ''))}
+              />
+              <span className="muted">×</span>
+              <input
+                className="input"
+                style={{ width: 78 }}
+                value={height}
+                placeholder={String(config.gameHeight)}
+                onChange={(e) => setHeight(e.target.value.replace(/\D/g, ''))}
+              />
+            </div>
+          </div>
+
+          <TriField
+            label="全屏启动"
+            value={fullscreen}
+            globalText={config.fullscreen ? '开启' : '关闭'}
+            onChange={setFullscreen}
+          />
+          <TriField
+            label="启动后保留窗口"
+            value={keepOpen}
+            globalText={config.keepLauncherOpen ? '开启' : '关闭'}
+            onChange={setKeepOpen}
+          />
+          <TriField
+            label="版本隔离"
+            value={isolation}
+            globalText={config.versionIsolation ? '开启' : '关闭'}
+            onChange={setIsolation}
+            desc="开启后模组、存档、配置存放于 versions/版本名/"
+          />
+          <TriField
+            label="启动前优化内存"
+            value={autoOptimize}
+            globalText={config.autoMemoryOptimize ? '开启' : '关闭'}
+            onChange={setAutoOptimize}
+          />
+        </div>
+
+        <div className="modal-foot">
+          <button className="btn ghost" onClick={handleReset}>
+            恢复全局设置
+          </button>
+          <div style={{ flex: 1 }} />
+          <button className="btn" onClick={onClose}>
+            取消
+          </button>
+          <button className="btn primary" onClick={handleSave}>
+            保存
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** 愚人节版本 ID：Mojang 清单中标记为快照，实际是愚人节玩笑版本 */
+const APRIL_FOOLS = new Set([
+  '15w14a',
+  '1.RV-Pre1',
+  '3D Shareware v1.34',
+  '20w14infinite',
+  '22w13oneblockatatime',
+  '23w13a_or_b',
+  '24w14potato',
+  '25w14craftmine',
+])
+
+type VersionCategory = 'release' | 'snapshot' | 'legacy' | 'fools'
+
+const CATEGORY_LABEL: Record<VersionCategory, string> = {
+  release: '正式版',
+  snapshot: '快照版',
+  legacy: '远古版',
+  fools: '愚人节版',
+}
+
+const CATEGORY_ORDER: VersionCategory[] = ['release', 'snapshot', 'legacy', 'fools']
+
+function categoryOf(v: RemoteVersion): VersionCategory {
+  if (APRIL_FOOLS.has(v.id)) return 'fools'
+  if (v.type === 'release') return 'release'
+  if (v.type === 'old_beta' || v.type === 'old_alpha') return 'legacy'
+  return 'snapshot'
+}
+
+const KIND_LABEL: Record<'vanilla' | 'fabric' | 'quilt' | 'forge' | 'neoforge', string> = {
+  vanilla: '原版',
+  fabric: 'Fabric',
+  quilt: 'Quilt',
+  forge: 'Forge',
+  neoforge: 'NeoForge',
+}
+
+/** 加载器安装用的 Minecraft 版本选择：与原版下载一致的分类标签 + 列表观感 */
+function McVersionPicker({
+  category,
+  onCategory,
+  q,
+  onQuery,
+  grouped,
+  loading,
+  value,
+  onChange,
+  maxHeight = 200,
+}: {
+  category: VersionCategory
+  onCategory: (c: VersionCategory) => void
+  q: string
+  onQuery: (v: string) => void
+  grouped: Record<VersionCategory, RemoteVersion[]>
+  loading: boolean
+  value: string
+  onChange: (v: string) => void
+  maxHeight?: number
+}) {
+  const list = useMemo(() => {
+    let items = grouped[category]
+    if (q.trim()) {
+      const key = q.trim().toLowerCase()
+      items = items.filter((v) => v.id.toLowerCase().includes(key))
+    }
+    return items.slice(0, 300)
+  }, [grouped, category, q])
+
+  return (
+    <>
+      <div className="tabs" style={{ alignSelf: 'flex-start' }}>
+        {CATEGORY_ORDER.map((key) => (
+          <button
+            key={key}
+            className={`tab${category === key ? ' active' : ''}`}
+            onClick={() => onCategory(key)}
+          >
+            {CATEGORY_LABEL[key]}
+            <span className="muted" style={{ marginLeft: 5, fontSize: 11 }}>
+              {grouped[key].length}
+            </span>
+          </button>
+        ))}
+      </div>
+      <div style={{ position: 'relative' }}>
+        <Icon
+          name="search"
+          size={14}
+          style={{ position: 'absolute', left: 10, top: 10, color: 'var(--text-3)' }}
+        />
+        <input
+          className="input"
+          style={{ paddingLeft: 30 }}
+          placeholder="搜索版本，例如 1.20"
+          value={q}
+          onChange={(e) => onQuery(e.target.value)}
+        />
+      </div>
+      <div className="list" style={{ maxHeight, overflowY: 'auto', paddingRight: 2 }}>
+        {loading && (
+          <div className="empty" style={{ padding: 18 }}>
+            <Icon name="refresh" size={18} className="spin" />
+            <div className="empty-desc">正在获取版本列表…</div>
+          </div>
+        )}
+        {!loading && list.length === 0 && (
+          <div className="empty" style={{ padding: 18 }}>
+            <div className="empty-desc">
+              {q.trim() ? '没有匹配的版本' : `「${CATEGORY_LABEL[category]}」暂无可安装版本`}
+            </div>
+          </div>
+        )}
+        {!loading &&
+          list.map((v) => {
+            const active = v.id === value
+            return (
+              <div
+                key={v.id}
+                className={`row-card${active ? ' selected' : ''}`}
+                style={{ padding: '8px 12px', cursor: 'pointer' }}
+                onClick={() => onChange(v.id)}
+              >
+                <div className="row-main">
+                  <div className="row-name">
+                    {v.id}
+                    {active && <span className="tag primary">已选</span>}
+                  </div>
+                  <div className="row-meta">
+                    <span>{categoryOf(v) === 'fools' ? '愚人节' : TYPE_LABEL[v.type] || v.type}</span>
+                    <span>·</span>
+                    <span>{formatDate(v.releaseTime)}</span>
+                  </div>
+                </div>
+                {active && <Icon name="check" size={15} style={{ color: 'var(--primary)' }} />}
+              </div>
+            )
+          })}
+      </div>
+    </>
   )
 }
 
@@ -182,22 +620,26 @@ function InstallModal({ onClose }: { onClose: () => void }) {
   const saveConfig = useStore((s) => s.saveConfig)
   const setProgress = useStore((s) => s.setProgress)
 
-  const [tab, setTab] = useState<'vanilla' | 'fabric' | 'forge' | 'neoforge'>('vanilla')
+  const [tab, setTab] = useState<'vanilla' | 'fabric' | 'quilt' | 'forge' | 'neoforge'>('vanilla')
   const [manifest, setManifest] = useState<RemoteVersion[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [q, setQ] = useState('')
-  const [typeFilter, setTypeFilter] = useState<'release' | 'all'>('release')
+  const [category, setCategory] = useState<VersionCategory>('release')
   const [installing, setInstalling] = useState('')
   // 安装前可修改版本名称（原版与所有模组加载器通用）
   const [rename, setRename] = useState<{
-    kind: 'vanilla' | 'fabric' | 'forge' | 'neoforge'
+    kind: 'vanilla' | 'fabric' | 'quilt' | 'forge' | 'neoforge'
     mc: string
     name: string
   } | null>(null)
 
   /** 校验自定义版本名称，返回错误信息，空字符串表示合法 */
-  function nameIssue(value: string, kind: 'vanilla' | 'fabric' | 'forge' | 'neoforge', mc: string): string {
+  function nameIssue(
+    value: string,
+    kind: 'vanilla' | 'fabric' | 'quilt' | 'forge' | 'neoforge',
+    mc: string,
+  ): string {
     const name = value.trim()
     if (!name) return '版本名称不能为空'
     if (/[<>:"/\\|?*\x00-\x1f]/.test(name)) {
@@ -213,16 +655,17 @@ function InstallModal({ onClose }: { onClose: () => void }) {
     return ''
   }
 
-  const [fabricMc, setFabricMc] = useState('')
-  const [fabricLoader, setFabricLoader] = useState('')
-  const [fabricLoaderList, setFabricLoaderList] = useState<Array<{ version: string; stable: boolean }>>([])
-  const [fabricLoaderLoading, setFabricLoaderLoading] = useState(false)
+  // Fabric / Quilt 共用：所选 Minecraft 版本与 Loader 核心版本
+  const [loomMc, setLoomMc] = useState('')
+  const [loomLoader, setLoomLoader] = useState('')
+  const [loomLoaderList, setLoomLoaderList] = useState<Array<{ version: string; stable: boolean }>>([])
+  const [loomLoaderLoading, setLoomLoaderLoading] = useState(false)
 
-  // Fabric API：安装 Fabric 时可一并下载到该版本的 mods 目录
-  const [fabricApiOn, setFabricApiOn] = useState(true)
-  const [fabricApiVer, setFabricApiVer] = useState('')
-  const [fabricApiList, setFabricApiList] = useState<ResourceVersion[]>([])
-  const [fabricApiLoading, setFabricApiLoading] = useState(false)
+  // Fabric API：安装 Fabric / Quilt 时可一并下载到该版本的 mods 目录
+  const [apiOn, setApiOn] = useState(true)
+  const [apiVer, setApiVer] = useState('')
+  const [apiList, setApiList] = useState<ResourceVersion[]>([])
+  const [apiLoading, setApiLoading] = useState(false)
 
   const [loaderMc, setLoaderMc] = useState('')
   const [loaderVer, setLoaderVer] = useState('')
@@ -253,61 +696,65 @@ function InstallModal({ onClose }: { onClose: () => void }) {
   const releases = useMemo(() => manifest.filter((v) => v.type === 'release'), [manifest])
 
   useEffect(() => {
-    if (!fabricMc && releases.length) setFabricMc(releases[0].id)
-  }, [releases, fabricMc])
+    if (!loomMc && releases.length) setLoomMc(releases[0].id)
+  }, [releases, loomMc])
 
   useEffect(() => {
     if (!loaderMc && releases.length) setLoaderMc(releases[0].id)
   }, [releases, loaderMc])
 
-  // Fabric Loader 核心版本列表
+  // Fabric / Quilt Loader 核心版本列表
   useEffect(() => {
-    if (tab !== 'fabric' || !fabricMc) return
+    if ((tab !== 'fabric' && tab !== 'quilt') || !loomMc) return
     let cancelled = false
-    setFabricLoaderLoading(true)
-    setFabricLoaderList([])
-    window.api.versions
-      .fabricLoaders(fabricMc)
+    setLoomLoaderLoading(true)
+    setLoomLoaderList([])
+    setLoomLoader('')
+    const task =
+      tab === 'quilt'
+        ? window.api.versions.quiltLoaders(loomMc)
+        : window.api.versions.fabricLoaders(loomMc)
+    task
       .then((list) => {
         if (cancelled) return
-        setFabricLoaderList(list)
-        setFabricLoader(list[0]?.version || '')
+        setLoomLoaderList(list)
+        setLoomLoader(list[0]?.version || '')
       })
       .catch(() => {
-        if (!cancelled) setFabricLoaderList([])
+        if (!cancelled) setLoomLoaderList([])
       })
       .finally(() => {
-        if (!cancelled) setFabricLoaderLoading(false)
+        if (!cancelled) setLoomLoaderLoading(false)
       })
     return () => {
       cancelled = true
     }
-  }, [tab, fabricMc])
+  }, [tab, loomMc])
 
-  // Fabric API 版本列表（来自 Modrinth，按 Minecraft 版本与 Fabric 加载器筛选）
+  // Fabric API 版本列表（来自 Modrinth，按 Minecraft 版本筛选；Quilt 同样兼容）
   useEffect(() => {
-    if (tab !== 'fabric' || !fabricMc) return
+    if ((tab !== 'fabric' && tab !== 'quilt') || !loomMc) return
     let cancelled = false
-    setFabricApiLoading(true)
-    setFabricApiList([])
-    setFabricApiVer('')
+    setApiLoading(true)
+    setApiList([])
+    setApiVer('')
     window.api.resources
-      .versions('fabric-api', fabricMc, 'fabric', 'modrinth')
+      .versions('fabric-api', loomMc, 'fabric', 'modrinth')
       .then((list) => {
         if (cancelled) return
-        setFabricApiList(list)
-        setFabricApiVer(list[0]?.id || '')
+        setApiList(list)
+        setApiVer(list[0]?.id || '')
       })
       .catch(() => {
-        if (!cancelled) setFabricApiList([])
+        if (!cancelled) setApiList([])
       })
       .finally(() => {
-        if (!cancelled) setFabricApiLoading(false)
+        if (!cancelled) setApiLoading(false)
       })
     return () => {
       cancelled = true
     }
-  }, [tab, fabricMc])
+  }, [tab, loomMc])
 
   // Forge / NeoForge 版本列表
   useEffect(() => {
@@ -341,15 +788,26 @@ function InstallModal({ onClose }: { onClose: () => void }) {
     }
   }, [tab, loaderMc])
 
+  /** 按类别分组：正式版 / 快照版 / 远古版 / 愚人节版 */
+  const grouped = useMemo(() => {
+    const map: Record<VersionCategory, RemoteVersion[]> = {
+      release: [],
+      snapshot: [],
+      legacy: [],
+      fools: [],
+    }
+    for (const v of manifest) map[categoryOf(v)].push(v)
+    return map
+  }, [manifest])
+
   const filtered = useMemo(() => {
-    let list = manifest
-    if (typeFilter === 'release') list = list.filter((v) => v.type === 'release')
+    let list = grouped[category]
     if (q.trim()) {
       const key = q.trim().toLowerCase()
       list = list.filter((v) => v.id.toLowerCase().includes(key))
     }
     return list.slice(0, 200)
-  }, [manifest, typeFilter, q])
+  }, [grouped, category, q])
 
   async function installVanilla(id: string, name?: string) {
     setInstalling(id)
@@ -361,50 +819,71 @@ function InstallModal({ onClose }: { onClose: () => void }) {
       name,
     )
     setInstalling('')
-    setProgress(null)
+    const cancelled = !res.ok && res.message.includes('取消')
+    setProgress(
+      cancelled ? { stage: 'cancelled', message: '已取消下载', current: 1, total: 1 } : null,
+    )
     if (res.ok) {
       await refreshVersions()
       // 安装完成后自动切换到新版本，避免启动时仍使用原来的原版版本
       if (res.id) await saveConfig({ selectedVersion: res.id })
       toast(`${res.id || id} 安装完成，已切换到该版本`, 'success')
       onClose()
+    } else if (cancelled) {
+      toast('已取消下载', 'info')
     } else {
       toast(res.message, 'error')
     }
   }
 
-  async function installFabric(name?: string) {
-    if (!fabricMc) return
-    setInstalling('fabric')
-    setProgress({ stage: 'prepare', message: '准备安装 Fabric…', current: 0, total: 0 })
-    const res = await window.api.versions.installFabric(
-      fabricMc,
-      fabricLoader.trim() || undefined,
-      config.gameDir || undefined,
-      config.downloadSource,
-      name,
-    )
+  async function installLoom(name?: string) {
+    if (!loomMc) return
+    const isQuilt = tab === 'quilt'
+    const label = isQuilt ? 'Quilt' : 'Fabric'
+    setInstalling(isQuilt ? 'quilt' : 'fabric')
+    setProgress({ stage: 'prepare', message: `准备安装 ${label}…`, current: 0, total: 0 })
+    const res = isQuilt
+      ? await window.api.versions.installQuilt(
+          loomMc,
+          loomLoader.trim() || undefined,
+          config.gameDir || undefined,
+          config.downloadSource,
+          name,
+        )
+      : await window.api.versions.installFabric(
+          loomMc,
+          loomLoader.trim() || undefined,
+          config.gameDir || undefined,
+          config.downloadSource,
+          name,
+        )
     setInstalling('')
-    setProgress(null)
+    const cancelled = !res.ok && res.message.includes('取消')
+    setProgress(
+      cancelled ? { stage: 'cancelled', message: '已取消下载', current: 1, total: 1 } : null,
+    )
     if (res.ok) {
       await refreshVersions()
       if (res.id) await saveConfig({ selectedVersion: res.id })
-      toast(`Fabric ${fabricMc} 安装完成，加载器已合并到该版本`, 'success')
-      // 可选：同时下载 Fabric API 到该版本的 mods 目录
-      if (fabricApiOn && fabricApiVer) {
+      toast(`${label} ${loomMc} 安装完成，加载器已合并到该版本`, 'success')
+      // 可选：同时下载 Fabric API 到该版本的 mods 目录（Quilt 兼容）
+      if (apiOn && apiVer) {
         setProgress({ stage: 'resource', message: '下载 Fabric API…', current: 0, total: 0 })
         try {
           const api = await window.api.resources.install({
             projectId: 'fabric-api',
-            versionId: fabricApiVer,
+            versionId: apiVer,
             type: 'mod',
             source: 'modrinth',
-            gameVersion: fabricMc,
+            gameVersion: loomMc,
             loader: 'fabric',
             targetVersionId: res.id,
           })
           if (api.ok) toast('Fabric API 已下载到该版本 mods 目录', 'success')
-          else toast(`Fabric API 下载失败：${api.message}`, 'error')
+          else if (api.message.includes('取消')) {
+            toast('已取消下载 Fabric API', 'info')
+            setProgress({ stage: 'cancelled', message: '已取消下载', current: 1, total: 1 })
+          } else toast(`Fabric API 下载失败：${api.message}`, 'error')
         } catch (err) {
           toast(`Fabric API 下载失败：${(err as Error).message}`, 'error')
         } finally {
@@ -412,6 +891,8 @@ function InstallModal({ onClose }: { onClose: () => void }) {
         }
       }
       onClose()
+    } else if (cancelled) {
+      toast('已取消下载', 'info')
     } else {
       toast(res.message, 'error')
     }
@@ -439,12 +920,17 @@ function InstallModal({ onClose }: { onClose: () => void }) {
             name,
           )
     setInstalling('')
-    setProgress(null)
+    const cancelled = !res.ok && res.message.includes('取消')
+    setProgress(
+      cancelled ? { stage: 'cancelled', message: '已取消下载', current: 1, total: 1 } : null,
+    )
     if (res.ok) {
       await refreshVersions()
       if (res.id) await saveConfig({ selectedVersion: res.id })
       toast(`${label} ${loaderVer} 安装完成，加载器已合并到该版本`, 'success')
       onClose()
+    } else if (cancelled) {
+      toast('已取消下载', 'info')
     } else {
       toast(res.message, 'error')
     }
@@ -470,6 +956,9 @@ function InstallModal({ onClose }: { onClose: () => void }) {
             <button className={`tab${tab === 'fabric' ? ' active' : ''}`} onClick={() => setTab('fabric')}>
               Fabric
             </button>
+            <button className={`tab${tab === 'quilt' ? ' active' : ''}`} onClick={() => setTab('quilt')}>
+              Quilt
+            </button>
             <button className={`tab${tab === 'forge' ? ' active' : ''}`} onClick={() => setTab('forge')}>
               Forge
             </button>
@@ -485,6 +974,20 @@ function InstallModal({ onClose }: { onClose: () => void }) {
 
           {tab === 'vanilla' && (
             <>
+              <div className="tabs" style={{ alignSelf: 'flex-start' }}>
+                {CATEGORY_ORDER.map((key) => (
+                  <button
+                    key={key}
+                    className={`tab${category === key ? ' active' : ''}`}
+                    onClick={() => setCategory(key)}
+                  >
+                    {CATEGORY_LABEL[key]}
+                    <span className="muted" style={{ marginLeft: 5, fontSize: 11 }}>
+                      {grouped[key].length}
+                    </span>
+                  </button>
+                ))}
+              </div>
               <div className="row">
                 <div style={{ position: 'relative', flex: 1 }}>
                   <Icon
@@ -500,20 +1003,6 @@ function InstallModal({ onClose }: { onClose: () => void }) {
                     onChange={(e) => setQ(e.target.value)}
                   />
                 </div>
-                <div className="tabs">
-                  <button
-                    className={`tab${typeFilter === 'release' ? ' active' : ''}`}
-                    onClick={() => setTypeFilter('release')}
-                  >
-                    正式版
-                  </button>
-                  <button
-                    className={`tab${typeFilter === 'all' ? ' active' : ''}`}
-                    onClick={() => setTypeFilter('all')}
-                  >
-                    全部
-                  </button>
-                </div>
               </div>
 
               <div className="list" style={{ maxHeight: 340, overflowY: 'auto', paddingRight: 2 }}>
@@ -524,13 +1013,22 @@ function InstallModal({ onClose }: { onClose: () => void }) {
                   </div>
                 )}
                 {error && <div className="empty-desc" style={{ color: 'var(--red)' }}>{error}</div>}
+                {!loading && !error && filtered.length === 0 && (
+                  <div className="empty" style={{ padding: 24 }}>
+                    <div className="empty-desc">
+                      {q.trim() ? `「${CATEGORY_LABEL[category]}」中没有匹配「${q.trim()}」的版本` : `「${CATEGORY_LABEL[category]}」暂无可安装版本`}
+                    </div>
+                  </div>
+                )}
                 {!loading &&
                   filtered.map((v) => (
                     <div key={v.id} className="row-card" style={{ padding: '9px 12px' }}>
                       <div className="row-main">
                         <div className="row-name">{v.id}</div>
                         <div className="row-meta">
-                          <span>{TYPE_LABEL[v.type] || v.type}</span>
+                          <span>
+                            {categoryOf(v) === 'fools' ? '愚人节' : TYPE_LABEL[v.type] || v.type}
+                          </span>
                           <span>·</span>
                           <span>{formatDate(v.releaseTime)}</span>
                         </div>
@@ -555,41 +1053,40 @@ function InstallModal({ onClose }: { onClose: () => void }) {
             </>
           )}
 
-          {tab === 'fabric' && (
+          {(tab === 'fabric' || tab === 'quilt') && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div className="field">
-                <div className="field-label">Minecraft 版本</div>
-                <div className="field-body">
-                  <select
-                    className="input"
-                    value={fabricMc}
-                    onChange={(e) => setFabricMc(e.target.value)}
-                  >
-                    {releases.length === 0 && <option value="">{loading ? '加载中…' : '暂无'}</option>}
-                    {releases.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.id}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              <div className="row">
+                <span style={{ fontSize: 12.5, color: 'var(--text-2)' }}>Minecraft 版本</span>
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  当前：{loomMc || '未选择'}
+                </span>
               </div>
+              <McVersionPicker
+                category={category}
+                onCategory={setCategory}
+                q={q}
+                onQuery={setQ}
+                grouped={grouped}
+                loading={loading}
+                value={loomMc}
+                onChange={setLoomMc}
+              />
               <div className="field">
                 <div className="field-label">Loader 核心版本</div>
                 <div className="field-body">
                   <select
                     className="input"
-                    value={fabricLoader}
-                    disabled={fabricLoaderLoading}
-                    onChange={(e) => setFabricLoader(e.target.value)}
+                    value={loomLoader}
+                    disabled={loomLoaderLoading}
+                    onChange={(e) => setLoomLoader(e.target.value)}
                   >
-                    {fabricLoaderLoading && <option value="">正在获取 Loader 版本…</option>}
-                    {!fabricLoaderLoading && fabricLoaderList.length === 0 && (
+                    {loomLoaderLoading && <option value="">正在获取 Loader 版本…</option>}
+                    {!loomLoaderLoading && loomLoaderList.length === 0 && (
                       <option value="">暂无版本，安装时自动选择稳定版</option>
                     )}
-                    {fabricLoaderList.map((v) => (
+                    {loomLoaderList.map((v) => (
                       <option key={v.version} value={v.version}>
-                        Fabric Loader {v.version}
+                        {tab === 'quilt' ? 'Quilt' : 'Fabric'} Loader {v.version}
                         {v.stable ? '' : '（测试版）'}
                       </option>
                     ))}
@@ -600,21 +1097,21 @@ function InstallModal({ onClose }: { onClose: () => void }) {
                 <div className="field-label">Fabric API</div>
                 <div className="field-body">
                   <button
-                    className={`switch${fabricApiOn ? ' on' : ''}`}
-                    title={fabricApiOn ? '点击关闭同时下载 Fabric API' : '点击开启同时下载 Fabric API'}
-                    onClick={() => setFabricApiOn(!fabricApiOn)}
+                    className={`switch${apiOn ? ' on' : ''}`}
+                    title={apiOn ? '点击关闭同时下载 Fabric API' : '点击开启同时下载 Fabric API'}
+                    onClick={() => setApiOn(!apiOn)}
                   />
                   <select
                     className="input"
-                    value={fabricApiVer}
-                    disabled={!fabricApiOn || fabricApiLoading}
-                    onChange={(e) => setFabricApiVer(e.target.value)}
+                    value={apiVer}
+                    disabled={!apiOn || apiLoading}
+                    onChange={(e) => setApiVer(e.target.value)}
                   >
-                    {fabricApiLoading && <option value="">正在获取 Fabric API 版本…</option>}
-                    {!fabricApiLoading && fabricApiList.length === 0 && (
+                    {apiLoading && <option value="">正在获取 Fabric API 版本…</option>}
+                    {!apiLoading && apiList.length === 0 && (
                       <option value="">该版本暂无 Fabric API</option>
                     )}
-                    {fabricApiList.map((v) => (
+                    {apiList.map((v) => (
                       <option key={v.id} value={v.id}>
                         Fabric API {v.versionNumber}
                       </option>
@@ -623,15 +1120,15 @@ function InstallModal({ onClose }: { onClose: () => void }) {
                 </div>
               </div>
               <div className="field-desc" style={{ marginTop: 0 }}>
-                可选择全部 Fabric Loader 版本（含测试版），默认最新稳定版；开启 Fabric API
-                后会把所选 API 版本一并下载到该版本的 mods 目录。
+                可选择全部 {tab === 'quilt' ? 'Quilt' : 'Fabric'} Loader 版本（含测试版），默认最新稳定版；开启
+                Fabric API 后会把所选 API 版本一并下载到该版本的 mods 目录（Quilt 兼容 Fabric API）。
               </div>
               <button
                 className="btn primary"
-                disabled={!fabricMc || !!installing || fabricLoaderLoading}
-                onClick={() => setRename({ kind: 'fabric', mc: fabricMc, name: fabricMc })}
+                disabled={!loomMc || !!installing || loomLoaderLoading}
+                onClick={() => setRename({ kind: tab, mc: loomMc, name: loomMc })}
               >
-                {installing === 'fabric' ? (
+                {installing === tab ? (
                   <>
                     <Icon name="refresh" size={14} className="spin" />
                     安装中…
@@ -639,7 +1136,7 @@ function InstallModal({ onClose }: { onClose: () => void }) {
                 ) : (
                   <>
                     <Icon name="download" size={14} />
-                    安装 Fabric
+                    安装 {tab === 'quilt' ? 'Quilt' : 'Fabric'}
                   </>
                 )}
               </button>
@@ -648,19 +1145,22 @@ function InstallModal({ onClose }: { onClose: () => void }) {
 
           {(tab === 'forge' || tab === 'neoforge') && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div className="field">
-                <div className="field-label">Minecraft 版本</div>
-                <div className="field-body">
-                  <select className="input" value={loaderMc} onChange={(e) => setLoaderMc(e.target.value)}>
-                    {releases.length === 0 && <option value="">{loading ? '加载中…' : '暂无'}</option>}
-                    {releases.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.id}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              <div className="row">
+                <span style={{ fontSize: 12.5, color: 'var(--text-2)' }}>Minecraft 版本</span>
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  当前：{loaderMc || '未选择'}
+                </span>
               </div>
+              <McVersionPicker
+                category={category}
+                onCategory={setCategory}
+                q={q}
+                onQuery={setQ}
+                grouped={grouped}
+                loading={loading}
+                value={loaderMc}
+                onChange={setLoaderMc}
+              />
               <div className="field">
                 <div className="field-label">{tab === 'forge' ? 'Forge' : 'NeoForge'} 版本</div>
                 <div className="field-body">
@@ -734,13 +1234,7 @@ function InstallModal({ onClose }: { onClose: () => void }) {
                 <div className="field-desc" style={{ marginTop: 0 }}>
                   {rename.kind === 'vanilla'
                     ? `正在下载原版 ${rename.mc}，可以给它起一个便于区分的名称。`
-                    : `正在安装 ${
-                        rename.kind === 'fabric'
-                          ? 'Fabric'
-                          : rename.kind === 'forge'
-                            ? 'Forge'
-                            : 'NeoForge'
-                      }（Minecraft ${rename.mc}），可以给合并后的版本起一个便于区分的名称。`}
+                    : `正在安装 ${KIND_LABEL[rename.kind]}（Minecraft ${rename.mc}），可以给合并后的版本起一个便于区分的名称。`}
                 </div>
                 <input
                   className="input"
@@ -768,7 +1262,7 @@ function InstallModal({ onClose }: { onClose: () => void }) {
                     onClick={() => {
                       const name = rename.name.trim()
                       if (rename.kind === 'vanilla') installVanilla(rename.mc, name)
-                      else if (rename.kind === 'fabric') installFabric(name)
+                      else if (rename.kind === 'fabric' || rename.kind === 'quilt') installLoom(name)
                       else installForgeLike(name)
                     }}
                   >
