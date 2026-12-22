@@ -19,6 +19,7 @@ import type {
   ResourceSource,
   ResourceVersion,
   ResourceType,
+  SakuraStatus,
 } from './types'
 
 export type Source = 'official' | 'bmclapi'
@@ -166,6 +167,14 @@ export interface LauncherApi {
     openDir(dir?: string): Promise<void>
     /** 订阅游戏启动进度，返回取消订阅函数 */
     onLaunchProgress(cb: (p: LaunchProgress) => void): () => void
+  }
+  sakura: {
+    /** 刷新樱花穿透账号、客户端与隧道状态 */
+    status(): Promise<SakuraStatus>
+    /** 绑定或清空访问密钥，绑定时会验证密钥 */
+    setToken(token: string): Promise<OpResult>
+    start(id: number): Promise<OpResult>
+    stop(id: number): Promise<OpResult>
   }
   mods: {
     list(gameDir: string | undefined, versionId?: string): Promise<ModFile[]>

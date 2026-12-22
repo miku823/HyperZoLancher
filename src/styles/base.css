@@ -32,6 +32,13 @@
   --titlebar-h: 40px;
   --sidebar-w: 74px;
 
+  /* 全局动效：只动画 transform / opacity，避免触发布局重排 */
+  --motion-fast: 140ms;
+  --motion-normal: 240ms;
+  --motion-slow: 340ms;
+  --ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-emphasized: cubic-bezier(0.16, 1, 0.3, 1);
+
   --font: 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif;
   --mono: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace;
 }
@@ -120,11 +127,15 @@ textarea {
 }
 
 @keyframes fadeUp {
-  from {
+  0% {
     opacity: 0;
-    transform: translateY(10px);
+    transform: translateY(12px);
   }
-  to {
+  65% {
+    opacity: 1;
+    transform: translateY(-1px);
+  }
+  100% {
     opacity: 1;
     transform: translateY(0);
   }
@@ -156,16 +167,78 @@ textarea {
 }
 
 @keyframes slideInRight {
-  from {
+  0% {
     opacity: 0;
-    transform: translateX(24px);
+    transform: translateX(26px);
   }
-  to {
+  70% {
+    opacity: 1;
+    transform: translateX(-2px);
+  }
+  100% {
     opacity: 1;
     transform: translateX(0);
   }
 }
 
+@keyframes modalEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.975);
+  }
+  62% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.003);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes listItemEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  70% {
+    opacity: 1;
+    transform: translateY(-1px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes floatEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.98);
+  }
+  68% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 .page-enter {
-  animation: fadeUp 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: fadeUp var(--motion-normal) var(--ease-standard) both;
+}
+
+/* 系统要求减少动态效果时，保留状态变化但取消位移动画 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

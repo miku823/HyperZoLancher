@@ -6,6 +6,7 @@ const NAV: Array<{ key: PageKey; label: string; icon: string }> = [
   { key: 'versions', label: '版本', icon: 'layers' },
   { key: 'mods', label: '模组', icon: 'puzzle' },
   { key: 'resources', label: '资源', icon: 'sparkles' },
+  { key: 'multiplayer', label: '联机', icon: 'link' },
   { key: 'settings', label: '设置', icon: 'settings' },
 ]
 

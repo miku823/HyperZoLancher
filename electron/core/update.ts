@@ -5,11 +5,45 @@ import { app } from 'electron'
 import { ensureDir } from './paths'
 import { downloadFile } from './download'
 import { log } from './log'
+import { LAUNCHER_UPDATE_REPO } from '../../src/shared/defaults'
 import type { DownloadProgress, LauncherUpdate } from '../../src/shared/types'
 
 /** 启动器更新：通过 GitHub Releases 检查并安装便携版更新 */
 
 const UA = 'HyperZoLauncher-Updater (Minecraft Launcher)'
+/** 国内网络直连 GitHub 失败时使用的镜像，仍保留 HTTPS 证书校验 */
+const GITHUB_MIRROR = 'https://gh-proxy.com/'
+/** 上次检查更新时成功的通道，下载更新包时优先复用 */
+let preferredGithubMirror = ''
+
+/** 直连优先；直连失败后自动尝试镜像。已成功过镜像时优先使用镜像 */
+function githubRequestUrls(url: string): string[] {
+  if (!/^https:\/\/(?:api\.)?github\.com\//i.test(url)) return [url]
+  const mirrorUrl = `${GITHUB_MIRROR}${url}`
+  return preferredGithubMirror ? [mirrorUrl, url] : [url, mirrorUrl]
+}
+
+/** 请求 GitHub JSON，并限制连接与读取总耗时，避免直连失败时长期卡住 */
+async function fetchGithubJson<T>(url: string, timeoutMs: number): Promise<{ status: number; data: T }> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': UA, Accept: 'application/vnd.github+json' },
+      signal: controller.signal,
+    })
+    if (!res.ok) return { status: res.status, data: null as T }
+    return { status: res.status, data: (await res.json()) as T }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function errorText(err: unknown): string {
+  const error = err as Error & { cause?: { code?: string } }
+  if (error.name === 'AbortError') return '连接超时'
+  return error.cause?.code || error.message || '未知网络错误'
+}
 
 interface GithubAsset {
   name?: string
@@ -48,15 +82,6 @@ export function compareVersion(a: string, b: string): number {
   return 0
 }
 
-/** owner/repo：兼容直接粘贴 GitHub 仓库地址 */
-function normalizeRepo(repo?: string): string {
-  return (repo || '')
-    .trim()
-    .replace(/^https?:\/\/github\.com\//i, '')
-    .replace(/\.git$/i, '')
-    .replace(/\/+$/, '')
-}
-
 /** 从发布附件里挑选便携版安装包 */
 function pickAsset(assets: GithubAsset[]): GithubAsset | undefined {
   const exe = assets.filter((a) => /\.exe$/i.test(a.name || '') && a.browser_download_url)
@@ -74,35 +99,43 @@ export interface UpdateCheckResult {
   update?: LauncherUpdate
 }
 
-/** 检查 GitHub Releases 是否有新版本 */
-export async function checkLauncherUpdate(repoInput?: string): Promise<UpdateCheckResult> {
-  const repo = normalizeRepo(repoInput)
+/** 检查内置 GitHub 仓库的 Releases 是否有新版本 */
+export async function checkLauncherUpdate(): Promise<UpdateCheckResult> {
+  const repo = LAUNCHER_UPDATE_REPO
   const current = app.getVersion()
-  if (!repo) return { ok: false, message: '请先在设置中填写更新仓库（格式 owner/repo）' }
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) {
-    return { ok: false, message: '更新仓库格式不正确，应形如 owner/repo' }
-  }
 
-  let res: Response
-  try {
-    res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-      headers: { 'User-Agent': UA, Accept: 'application/vnd.github+json' },
-    })
-  } catch (err) {
-    log('warn', `检查启动器更新失败：${(err as Error).message}`)
-    return { ok: false, message: `无法连接 GitHub：${(err as Error).message}` }
+  const apiUrl = `https://api.github.com/repos/${repo}/releases/latest`
+  const requestUrls = githubRequestUrls(apiUrl)
+  let data: GithubRelease | null = null
+  let lastError = ''
+  for (let i = 0; i < requestUrls.length; i++) {
+    const requestUrl = requestUrls[i]
+    try {
+      const result = await fetchGithubJson<GithubRelease>(requestUrl, i === 0 ? 12000 : 30000)
+      if (result.status === 404) {
+        return { ok: false, message: `仓库 ${repo} 还没有已发布的 Release` }
+      }
+      if (result.status !== 200) {
+        lastError = `HTTP ${result.status}`
+        continue
+      }
+      data = result.data
+      preferredGithubMirror = requestUrl === apiUrl ? '' : GITHUB_MIRROR
+      break
+    } catch (err) {
+      lastError = errorText(err)
+      log('warn', `GitHub 更新检查通道失败（${requestUrl}）：${lastError}`)
+    }
   }
-  if (res.status === 404) {
-    return { ok: false, message: `仓库 ${repo} 还没有已发布的 Release` }
+  if (!data) {
+    return {
+      ok: false,
+      message: `无法连接 GitHub（已尝试直连和镜像加速）：${lastError || '未知错误'}`,
+    }
   }
-  if (!res.ok) {
-    return { ok: false, message: `检查更新失败：HTTP ${res.status}` }
-  }
-
-  const data = (await res.json()) as GithubRelease
-  const version = String(data.tag_name || data.name || '')
-    .replace(/^v/i, '')
-    .trim()
+  const rawVersion = String(data.tag_name || data.name || '').trim()
+  // 兼容 1.0.5、v1.0.5、HyperZoLancher-v1.0.5 等 Release 标签
+  const version = rawVersion.match(/\d+(?:\.\d+)+/)?.[0] || rawVersion.replace(/^v/i, '')
   if (!version) return { ok: false, message: '发布信息中没有可识别的版本号' }
   if (compareVersion(version, current) <= 0) {
     return { ok: true, message: `当前已是最新版本 ${current}` }
@@ -134,28 +167,46 @@ export async function downloadUpdate(
   const dir = ensureDir(path.join(app.getPath('temp'), 'hyperzo-update'))
   const safeName = (assetName || 'HyperZoLauncher-update.exe').replace(/[\\/:*?"<>|]/g, '_')
   const dest = path.join(dir, safeName)
-  if (fs.existsSync(dest)) fs.rmSync(dest, { force: true })
-  await downloadFile(
-    assetUrl,
-    dest,
-    3,
-    600000,
-    undefined,
-    (done, total, speed) =>
-      onProgress({
-        stage: 'update',
-        message: '正在下载启动器更新…',
-        current: 0,
-        total: 1,
-        file: safeName,
-        bytesDone: done,
-        bytesTotal: total,
-        speed,
-      }),
-    signal,
-  )
-  onProgress({ stage: 'update', message: '更新包下载完成', current: 1, total: 1, file: safeName })
-  return dest
+  const requestUrls = githubRequestUrls(assetUrl)
+  let lastError = ''
+  for (const requestUrl of requestUrls) {
+    const usingMirror = requestUrl !== assetUrl
+    try {
+      if (fs.existsSync(dest)) fs.rmSync(dest, { force: true })
+      await downloadFile(
+        requestUrl,
+        dest,
+        2,
+        600000,
+        undefined,
+        (done, total, speed) =>
+          onProgress({
+            stage: 'update',
+            message: usingMirror ? '正在通过镜像下载启动器更新…' : '正在下载启动器更新…',
+            current: 0,
+            total: 1,
+            file: safeName,
+            bytesDone: done,
+            bytesTotal: total,
+            speed,
+          }),
+        signal,
+      )
+      preferredGithubMirror = usingMirror ? GITHUB_MIRROR : ''
+      onProgress({ stage: 'update', message: '更新包下载完成', current: 1, total: 1, file: safeName })
+      return dest
+    } catch (err) {
+      if (signal?.aborted) throw err
+      lastError = errorText(err)
+      log('warn', `更新包下载通道失败（${requestUrl}）：${lastError}`)
+    }
+  }
+  try {
+    fs.rmSync(dest, { force: true })
+  } catch {
+    /* 清理失败不影响错误提示 */
+  }
+  throw new Error(`更新包下载失败（已尝试直连和镜像加速）：${lastError || '未知错误'}`)
 }
 
 /** PowerShell 单引号字符串转义 */

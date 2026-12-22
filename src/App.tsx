@@ -7,6 +7,7 @@ import { Home } from './pages/Home'
 import { Versions } from './pages/Versions'
 import { Mods } from './pages/Mods'
 import { Resources } from './pages/Resources'
+import { Multiplayer } from './pages/Multiplayer'
 import { Settings } from './pages/Settings'
 import { Logs } from './pages/Logs'
 import { useStore } from './store/useStore'
@@ -126,7 +127,7 @@ export default function App() {
     const offUpdate = window.api.launcher.onUpdateAvailable((u) => {
       useStore
         .getState()
-        .toast(`发现启动器新版本 ${u.version}，可在「设置 → 启动器更新」中安装`, 'info')
+        .toast(`发现启动器新版本 ${u.version}，可在「设置 → 启动器信息与更新」中安装`, 'info')
     })
     return () => {
       offLog()
@@ -157,6 +158,7 @@ export default function App() {
           {page === 'versions' && <Versions />}
           {page === 'mods' && <Mods />}
           {page === 'resources' && <Resources />}
+          {page === 'multiplayer' && <Multiplayer />}
           {page === 'settings' && <Settings />}
           {page === 'logs' && <Logs />}
         </main>

@@ -81,6 +81,12 @@ const api: LauncherApi = {
       return () => ipcRenderer.removeListener('launcher:launchProgress', listener)
     },
   },
+  sakura: {
+    status: () => ipcRenderer.invoke('sakura:status'),
+    setToken: (token: string) => ipcRenderer.invoke('sakura:setToken', token),
+    start: (id: number) => ipcRenderer.invoke('sakura:start', id),
+    stop: (id: number) => ipcRenderer.invoke('sakura:stop', id),
+  },
   mods: {
     list: (gameDir, versionId) => ipcRenderer.invoke('mods:list', gameDir, versionId),
     toggle: (filePath, enable) => ipcRenderer.invoke('mods:toggle', filePath, enable),

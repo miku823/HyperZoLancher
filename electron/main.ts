@@ -6,15 +6,18 @@ import os from 'node:os'
 import { loadConfig, saveConfig } from './core/config'
 import { ensureDir, resolveGameDir, versionsDir, LOG_DIR, APP_DIR, totalMemoryMB, freeMemoryMB } from './core/paths'
 import { scanVersions, deleteVersion } from './core/versions'
+import { resolvePublishedCoreVersions } from './core/coreVersion'
 import { detectJava, probeJava, pickJava, requiredJavaMajor } from './core/java'
 import { installVersion, installFabric, installQuilt, fetchQuiltLoaders, fetchRemoteManifest, fetchJson, hosts } from './core/download'
 import { fetchForgeVersions, fetchNeoForgeVersions, installForge, installNeoForge } from './core/loaders'
 import { searchResources, fetchResourceVersions, downloadResourceFile } from './core/modrinth'
 import { cfSearch, cfVersions, cfDownloadResource, verifyCurseForgeApiKey } from './core/curseforge'
+import { withChineseModNames, findEnglishModQuery } from './core/modNames'
 import { importModpack } from './core/modpack'
 import { launchGame, killGame, isGameRunning, setGameExitHandler, offlineUuid, type LaunchAccount } from './core/launch'
 import { watchGameWindow } from './core/gameWindow'
 import { optimizeMemory } from './core/memory'
+import { getSakuraStatus, setSakuraToken, startSakuraTunnel, stopSakuraTunnel, stopAllSakura } from './core/sakura'
 import { loadAccounts, upsertAccount, removeAccount, getAccount } from './core/accounts'
 import { requestDeviceCode, pollDeviceCode, loginWithMicrosoft, refreshMicrosoftToken } from './core/auth/microsoft'
 import { webLogin } from './core/auth/msWebLogin'
@@ -268,7 +271,10 @@ function registerIpc() {
   })
 
   ipcMain.handle('versions:list', (_e, gameDir?: string) => {
-    return scanVersions(gameDirOf(gameDir))
+    return resolvePublishedCoreVersions(
+      scanVersions(gameDirOf(gameDir)),
+      loadConfig().downloadSource,
+    )
   })
 
   ipcMain.handle('versions:remove', (_e, gameDir: string | undefined, id: string) => {
@@ -555,7 +561,15 @@ function registerIpc() {
       },
     ) => {
       try {
-        return args.source === 'curseforge' ? await cfSearch(args) : await searchResources(args)
+        const source = args.source === 'curseforge' ? 'curseforge' : 'modrinth'
+        const englishQuery =
+          args.type === 'mod' ? findEnglishModQuery(args.query || '', source) : ''
+        const searchArgs = englishQuery ? { ...args, query: englishQuery } : args
+        const result =
+          source === 'curseforge' ? await cfSearch(searchArgs) : await searchResources(searchArgs)
+        return args.type === 'mod'
+          ? { ...result, hits: withChineseModNames(result.hits, source) }
+          : result
       } catch (err) {
         log('error', `资源搜索失败：${(err as Error).message}`)
         throw err
@@ -813,6 +827,22 @@ function registerIpc() {
     await shell.openPath(target)
   })
 
+  ipcMain.handle('sakura:status', () => getSakuraStatus())
+  ipcMain.handle('sakura:setToken', (_e, token: string) => setSakuraToken(token))
+  ipcMain.handle('sakura:start', async (_e, id: number) => {
+    const signal = beginJob('download')
+    try {
+      return await startSakuraTunnel(id, sendProgress, signal)
+    } catch (err) {
+      if (signal.aborted) return { ok: false, message: '已取消樱花穿透客户端下载' }
+      log('error', `樱花穿透隧道启动失败：${(err as Error).message}`)
+      return { ok: false, message: `隧道启动失败：${(err as Error).message}` }
+    } finally {
+      endJob('download', signal)
+    }
+  })
+  ipcMain.handle('sakura:stop', (_e, id: number) => stopSakuraTunnel(id))
+
   ipcMain.handle('mods:list', (_e, gameDir: string | undefined, versionId?: string) => {
     const root = gameDirOf(gameDir)
     return scanMods(root, versionId, versionOwnDir(root, versionId))
@@ -854,7 +884,7 @@ function registerIpc() {
 
   /** 检查启动器更新（GitHub Releases） */
   ipcMain.handle('launcher:checkUpdate', async () => {
-    const res = await checkLauncherUpdate(loadConfig().updateRepo)
+    const res = await checkLauncherUpdate()
     if (res.update) log('info', `启动器可更新至 ${res.update.version}`)
     return res
   })
@@ -1113,7 +1143,7 @@ if (!gotLock) {
     // 启动后静默检查启动器更新，发现新版本时通知界面
     setTimeout(async () => {
       try {
-        const res = await checkLauncherUpdate(loadConfig().updateRepo)
+        const res = await checkLauncherUpdate()
         if (res.ok && res.update && mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('launcher:updateAvailable', res.update)
         }
@@ -1134,5 +1164,6 @@ if (!gotLock) {
   app.on('will-quit', () => {
     stopWindowWatch?.()
     stopWindowWatch = null
+    void stopAllSakura()
   })
 }

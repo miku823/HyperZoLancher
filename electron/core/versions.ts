@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import AdmZip from 'adm-zip'
 import { librariesDir, versionsDir, resolveGameDir } from './paths'
 import { checkRules } from './rules'
 import type { LocalVersion, LoaderType, VersionType } from '../../src/shared/types'
@@ -163,27 +164,110 @@ export function isStandardVersionId(id: string): boolean {
   )
 }
 
+/** 与 PCL2 一致的版本号提取规则，另补 Alpha / Beta 版本 */
+const VERSION_PATTERN =
+  /(([1-9][0-9]w[0-9]{2}[a-g])|((1|[2-9][0-9])\.[0-9]+(\.[0-9]+)?(-(pre|rc|snapshot-?)[1-9]*| Pre-Release( [1-9])?)?))(_unobfuscated)?/i
+
+function extractVersionName(text: string): string {
+  const matched = text.match(VERSION_PATTERN)?.[0]
+  if (matched) return matched
+  return text.match(/\b[ab]\d+\.\d+(?:\.\d+)?[a-z]?\b/i)?.[0] || ''
+}
+
+function findGameArgument(json: RawVersionJson, name: string): string {
+  const args = json.arguments?.game || []
+  for (let i = 0; i < args.length - 1; i++) {
+    if (args[i] === name && typeof args[i + 1] === 'string') return args[i + 1]
+  }
+  return ''
+}
+
+/** 从版本 jar 内嵌的 version.json 读取名称，这是 PCL2 识别自定义命名版本的重要依据 */
+function readJarVersionName(versionDir: string, id: string): string {
+  const jarPath = path.join(versionDir, `${id}.jar`)
+  if (!fs.existsSync(jarPath)) return ''
+  try {
+    const zip = new AdmZip(jarPath)
+    const entry = zip.getEntry('version.json')
+    if (!entry) return ''
+    const data = JSON.parse(entry.getData().toString('utf-8')) as { name?: string }
+    let name = String(data.name || '').trim()
+    if (!name || name.length >= 32) return ''
+    // 新版 jar 中可能是显示名，例如 26.1 Snapshot 1，转换为发布清单使用的 API 名
+    const snapshot = name.match(
+      /^((1|[2-9][0-9])\.[0-9]+(\.[0-9]+)?) Snapshot[ -]([1-9][0-9]*)$/i,
+    )
+    if (snapshot) name = `${snapshot[1]}-snapshot-${snapshot[4]}`
+    return name
+  } catch {
+    return ''
+  }
+}
+
 /**
- * 解析版本的真正游戏核心版本。
- * 版本文件夹使用自定义名称时，依次尝试：安装时记录的核心版本 → 继承的父版本
- * → 与本地标准版本相同的发布日期 → 与本地标准版本相同的客户端 jar 大小。
- * 无法识别时返回空字符串。
+ * 按 PCL2 的优先级识别真正的 Minecraft 核心版本：
+ * 安装记录 / clientVersion → HMCL patches → FML 参数 → 继承版本 → 下载地址
+ * → 加载器依赖 → jar 字段 → jar 内 version.json → JSON ID → 本地核心比对 → 名称正则。
  */
 function detectCoreVersion(
   id: string,
   json: RawVersionJson,
   merged: RawVersionJson,
+  versionDir: string,
   jarSize: number | undefined,
   byReleaseTime: Map<string, string>,
   byJarSize: Map<number, string | null>,
 ): string {
-  const recorded = [merged.hyperzoCore, json.hyperzoCore]
+  const recorded = [merged.hyperzoCore, json.hyperzoCore, merged.clientVersion, json.clientVersion]
     .map((v) => (typeof v === 'string' ? v.trim() : ''))
     .find(Boolean)
   if (recorded) return recorded
   if (isStandardVersionId(id)) return id
-  const parent = String(json.inheritsFrom || '').trim()
-  if (parent && isStandardVersionId(parent)) return parent
+  if (merged.type === 'pending') return 'pending'
+
+  // HMCL 格式：patches 中 id 为 game 的项记录原版版本
+  if (Array.isArray(merged.patches)) {
+    const gamePatch = merged.patches.find((p: any) => p?.id === 'game')
+    if (gamePatch?.version) return String(gamePatch.version)
+  }
+
+  // Forge / NeoForge 启动参数
+  const fmlVersion = findGameArgument(merged, '--fml.mcVersion')
+  if (fmlVersion) return fmlVersion
+
+  // 继承版本；LiteLoader 等格式优先使用 jar 字段
+  const inherit = String(json.inheritsFrom || merged.inheritsFrom || '').trim()
+  if (inherit) return String(merged.jar || json.jar || inherit).trim()
+
+  // 旧版客户端下载地址中直接包含版本号
+  const downloadMatch = JSON.stringify(merged.downloads || {}).match(
+    /launcher\.mojang\.com\/mc\/game\/([^/"]+)/i,
+  )
+  if (downloadMatch?.[1]) return downloadMatch[1]
+
+  // 从 Forge / OptiFine / Fabric / Quilt 的依赖坐标中识别核心版本
+  const librariesText = JSON.stringify(merged.libraries || [])
+  const libraryPatterns = [
+    /net\.minecraftforge:forge:([0-9]{1,2}\.[0-9+.]+)/i,
+    /net\.minecraftforge:fmlloader:([0-9]{1,2}\.[0-9+.]+)/i,
+    /optifine:OptiFine:([0-9]{1,2}\.[0-9+.]+)/i,
+    /(?:fabricmc|quiltmc):intermediary:([^\\"/:]+)/i,
+  ]
+  for (const pattern of libraryPatterns) {
+    const matched = librariesText.match(pattern)?.[1]
+    if (matched) return matched
+  }
+
+  const jarField = String(merged.jar || json.jar || '').trim()
+  if (jarField) return jarField
+
+  const jarVersionName = readJarVersionName(versionDir, id)
+  if (jarVersionName) return jarVersionName
+
+  const jsonId = extractVersionName(String(merged.id || json.id || ''))
+  if (jsonId) return jsonId
+
+  // 本地原版核心比对作为补充：发布时间相同，或 jar 大小唯一匹配
   const releaseTime = String(merged.releaseTime || json.releaseTime || '')
   const byTime = releaseTime ? byReleaseTime.get(releaseTime) : ''
   if (byTime) return byTime
@@ -191,7 +275,13 @@ function detectCoreVersion(
     const bySize = byJarSize.get(jarSize)
     if (typeof bySize === 'string') return bySize
   }
-  return ''
+
+  // PCL2 的最后回退：从文件夹名或去除 libraries 后的 JSON 文本提取版本号
+  const folderMatch = extractVersionName(id)
+  if (folderMatch) return folderMatch
+  const withoutLibraries = { ...merged }
+  delete withoutLibraries.libraries
+  return extractVersionName(JSON.stringify(withoutLibraries))
 }
 
 export function scanVersions(gameDirInput?: string): LocalVersion[] {
@@ -266,7 +356,7 @@ export function scanVersions(gameDirInput?: string): LocalVersion[] {
       hasJar,
       inheritsFrom: json.inheritsFrom,
       size: jarSizes.get(id) || 0,
-      coreVersion: detectCoreVersion(id, json, merged, jarSizes.get(id), byReleaseTime, byJarSize),
+      coreVersion: detectCoreVersion(id, json, merged, e.dir, jarSizes.get(id), byReleaseTime, byJarSize),
     })
   }
 

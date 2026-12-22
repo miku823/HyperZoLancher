@@ -228,8 +228,8 @@ async function runPool(
   if (cancelled || signal?.aborted) throw new CancelledError()
 }
 
-export async function fetchRemoteManifest(source: Source): Promise<RemoteVersion[]> {
-  const data = await fetchJson<{ versions: RemoteVersion[] }>(hosts(source).manifest)
+export async function fetchRemoteManifest(source: Source, signal?: AbortSignal): Promise<RemoteVersion[]> {
+  const data = await fetchJson<{ versions: RemoteVersion[] }>(hosts(source).manifest, 3, signal)
   return data.versions
 }
 

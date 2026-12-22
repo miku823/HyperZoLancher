@@ -16,9 +16,9 @@ export interface LocalVersion {
   inheritsFrom?: string
   size: number
   /**
-   * 实际游戏核心版本（原版版本号）。
-   * 版本文件夹使用自定义名称（如「我的世界生存」）时，通过安装记录、
-   * 继承关系或与本地标准版本比对解析得到；无法识别时为空字符串。
+   * Minecraft 官方发布版本号，不是版本文件夹名称。
+   * 自定义命名时优先比较版本 jar 与本地原版、Mojang 官方客户端的 SHA1，
+   * 安装记录与继承关系作为回退；无法识别时为空字符串。
    */
   coreVersion?: string
 }
@@ -99,8 +99,8 @@ export interface LauncherConfig {
   authlibServer: string
   /** CurseForge API Key（无 Key 时使用公共镜像，可能受限） */
   curseforgeApiKey: string
-  /** 启动器更新仓库（owner/repo），用于检查 GitHub Releases */
-  updateRepo: string
+  /** 樱花穿透访问密钥，仅本机保存 */
+  sakuraToken: string
   /** 各版本的独立设置，key 为版本 ID */
   versionSettings: Record<string, VersionSettings>
 }
@@ -243,7 +243,7 @@ export interface SystemInfo {
   arch: string
   cpu: string
   gameDir: string
-  /** 启动器自身版本号，例如 1.0.3 */
+  /** 启动器自身版本号，例如 1.0.5 */
   appVersion: string
 }
 
@@ -296,6 +296,26 @@ export interface MemoryOptimizeResult {
   freedMB: number
 }
 
+export interface SakuraTunnel {
+  id: number
+  name: string
+  protocol: string
+  localHost: string
+  localPort: number
+  remoteHost: string
+  remotePort: number
+  node: string
+  running: boolean
+  status: string
+}
+
+export interface SakuraStatus {
+  configured: boolean
+  username: string
+  clientReady: boolean
+  tunnels: SakuraTunnel[]
+}
+
 export interface ResourceHit {
   id: string
   slug: string
@@ -308,6 +328,8 @@ export interface ResourceHit {
   categories: string[]
   versions: string[]
   projectType: ResourceType
+  /** MC 百科中文译名，展示时作为英文原名前的前缀 */
+  chineseName?: string
 }
 
 export interface ResourceFile {

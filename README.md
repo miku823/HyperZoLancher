@@ -3,7 +3,7 @@
 一个 PCL 风格的 Minecraft 启动器，基于 Electron + React + TypeScript 构建。
 支持原版与主流模组加载器安装、正版 / 离线 / 外置登录、Modrinth 与 CurseForge 资源下载、整合包导入以及实时下载与启动进度显示。
 
-- 版本：1.0.3
+- 版本：1.0.5
 - 平台：Windows（仅提供便携版）
 - 数据独立：便携版所有配置、账号、游戏文件都与 exe 放在同一目录，复制整个文件夹即可迁移
 
@@ -37,13 +37,16 @@
 - 版本隔离：开启后每个版本使用独立的 `mods`、`saves`、`config` 等目录
 - 版本独立设置（PCL 风格）：每个版本可单独指定内存上限、Java、JVM 参数、附加游戏参数、游戏目录、窗口大小、全屏、启动后保留窗口、版本隔离与启动前内存优化；未填写的项继续沿用全局设置，可一键恢复为全局设置
 - 版本删除、打开版本目录、缺失主文件提示
-- 非标准版本名识别：版本文件夹使用自定义名称（如「我的世界生存」）时，自动识别其真实游戏核心版本（安装记录 → 继承父版本 → 发布日期 / 客户端 jar 比对），版本列表、主页与模组安装筛选均使用识别出的核心版本
+- 非标准版本名识别：采用 PCL2 的识别优先级，依次读取安装记录 / `clientVersion`、HMCL `patches`、FML 参数、继承版本、客户端下载地址、加载器依赖、`jar` 字段及 jar 内嵌 `version.json`，再结合本地核心与官方客户端 SHA1 比对，给出 Minecraft 官方版本号
 
 ### 资源下载
 
 - 资源站切换：Modrinth / CurseForge
 - 资源类型：模组、光影、材质包、整合包
-- 支持按 Minecraft 版本与加载器筛选
+- 支持按 Minecraft 版本与加载器筛选，搜索栏可一键重置关键词、游戏版本与加载器等全部筛选条件
+- 模组名称采用 PCL2 内置的 MC 百科中文名数据库（`PCLCS/Resource/WikiEntries.txt`），以「中文名 · 英文原名」展示，中文名位于英文名前
+- 模组搜索支持模糊字符比对：连续字符、非连续顺序字符与少量拼写错误均可匹配；平台无结果时自动扩大关键词召回后再筛选
+- 中文搜索会先从 MC 百科索引查找对应 Modrinth / CurseForge slug，再转换为英文关键词查询
 - 基于依赖关系自动下载前置模组
 - 下载模组时自动在已安装版本中匹配适配的游戏版本与加载器，安装前确认要写入的 `mods` 文件夹
 - 游戏版本筛选采用「大版本 → 小版本」二级下拉，选择大版本后小版本列表自动更新
@@ -51,6 +54,13 @@
   - `.mrpack`（Modrinth）
   - 通用 zip 整合包
   - CurseForge `manifest.json` 整合包
+
+### 联机（樱花穿透）
+
+- 新增独立「联机」页面，绑定樱花穿透访问密钥后即可读取账号与隧道列表
+- 使用官方 `api.natfrp.com/v4` 接口，展示隧道节点、本地映射、在线状态和远程连接地址，一键复制地址
+- 首次启动隧道时自动从官方接口下载当前 Windows 平台的 frpc，并校验文件大小与哈希
+- 可直接启动 / 停止本地隧道；访问密钥不会写入日志，退出启动器或更换账号时自动关闭相关进程
 
 ### 模组管理
 
@@ -76,7 +86,7 @@
 - 主题模式：浅色 / 深色 / 跟随系统
 - 自定义主题色
 - 自定义背景图片，支持不透明度与模糊调节
-- 界面动效开关
+- 界面动效开关：统一页面、弹窗、列表、Toast 与下载浮窗的分段过渡帧，并支持系统「减少动态效果」
 - 全部功能免费，无需解锁
 
 ---
@@ -174,7 +184,7 @@ npm run build
 npm run dist
 ```
 
-产物路径：`release/HyperZoLauncher 1.0.3.exe`
+产物路径：`release/HyperZoLauncher 1.0.5.exe`
 
 如果 electron-builder 下载二进制文件较慢，可以先设置镜像与缓存目录再执行打包：
 
@@ -192,7 +202,7 @@ node node_modules\electron-builder\cli.js --win portable --publish never
 便携版检测到 `PORTABLE_EXECUTABLE_DIR` 后，会把用户数据目录指向 exe 同级的 `HyperZoLauncher-Data`：
 
 ```
-HyperZoLauncher 1.0.3.exe
+HyperZoLauncher 1.0.5.exe
 HyperZoLauncher-Data/
 ├─ config.json          # 启动器配置
 ├─ accounts.json        # 账号信息
@@ -231,12 +241,12 @@ CurseForge 的搜索与下载接口需要 API Key。获取方式：
 
 ### 启动器更新
 
-设置页「启动器更新」中的仓库默认是 `miku823/HyperZoLancher`，检查该仓库 GitHub Releases 的最新发布：
+设置页「启动器信息与更新」使用源码内置的 `LAUNCHER_UPDATE_REPO` 常量，当前仓库为 `miku823/HyperZoLancher`，检查该仓库 GitHub Releases 的最新发布。设置页默认不显示仓库地址，仅提供检查与更新操作：
 
 - 有新版本时显示版本号与发布说明，可一键下载安装
+- GitHub 直连失败或超时后自动切换 `gh-proxy.com` 镜像，更新检查与更新包下载均支持回退，不关闭 HTTPS 证书校验
 - 便携版无法在运行时覆盖自身 exe，安装时由临时 PowerShell 脚本等待启动器退出后替换文件并重新启动
-- 发布时请把便携版产物（`HyperZoLauncher x.y.z.exe`）上传为 Release 附件，标签使用版本号（如 `1.0.3` 或 `v1.0.3`）
-- 留空则关闭自动更新检查
+- 发布时请把便携版产物（`HyperZoLauncher x.y.z.exe`）上传为 Release 附件，标签使用版本号（如 `1.0.5`、`v1.0.5` 或 `HyperZoLancher-v1.0.5`）
 
 ---
 

@@ -84,7 +84,6 @@ export function Settings() {
   const [accountOpen, setAccountOpen] = useState(false)
 
   // 启动器更新
-  const [repoDraft, setRepoDraft] = useState(config.updateRepo)
   const [updateChecking, setUpdateChecking] = useState(false)
   const [updateInstalling, setUpdateInstalling] = useState(false)
   const [updateMessage, setUpdateMessage] = useState('')
@@ -100,7 +99,6 @@ export function Settings() {
   useEffect(() => setWidthDraft(String(config.gameWidth)), [config.gameWidth])
   useEffect(() => setHeightDraft(String(config.gameHeight)), [config.gameHeight])
   useEffect(() => setCfKeyDraft(config.curseforgeApiKey), [config.curseforgeApiKey])
-  useEffect(() => setRepoDraft(config.updateRepo), [config.updateRepo])
 
   useEffect(() => {
     let cancelled = false
@@ -489,12 +487,15 @@ export function Settings() {
                 {config.memoryMB} MB
               </span>
             </Field>
-            <Field label="启动时自动优化内存">
+            <Field label="启动游戏时进行内存优化">
               <Switch
                 on={config.autoMemoryOptimize}
                 onChange={(v) => saveConfig({ autoMemoryOptimize: v })}
               />
             </Field>
+            <div className="field-desc">
+              开启后，每次启动游戏前都会自动整理后台进程内存并回收启动器内存，再启动游戏。
+            </div>
             <Field label="内存优化">
               <button className="btn sm" disabled={memOptimizing} onClick={optimizeMemoryNow}>
                 {memOptimizing ? (
@@ -664,33 +665,9 @@ export function Settings() {
             </button>
           </Section>
 
-          <Section
-            title="启动器更新"
-            icon="refresh"
-            hint={system?.appVersion ? `当前 ${system.appVersion}` : ''}
-          >
-            <Field label="更新仓库">
-              <input
-                className="input"
-                value={repoDraft}
-                placeholder="owner/repo，例如 miku823/HyperZoLancher"
-                onChange={(e) => setRepoDraft(e.target.value)}
-                onBlur={() => saveConfig({ updateRepo: repoDraft.trim() })}
-              />
-              <button
-                className="btn icon"
-                title="打开发布页"
-                onClick={() =>
-                  window.api.system.openExternal(
-                    `https://github.com/${repoDraft.trim() || 'miku823/HyperZoLancher'}/releases`,
-                  )
-                }
-              >
-                <Icon name="info" size={15} />
-              </button>
-            </Field>
+          <Section title="启动器信息与更新" icon="refresh">
             <div className="field-desc">
-              通过该仓库的 GitHub Releases 检查新版本；便携版可一键下载并自动替换重启，留空则关闭检查。
+              通过内置 GitHub Releases 源检查新版本；便携版可一键下载并自动替换重启。
             </div>
             <Field label="检查更新">
               <button
@@ -732,32 +709,25 @@ export function Settings() {
                 {updateInfo.notes.slice(0, 600)}
               </pre>
             )}
-          </Section>
-
-          <Section title="关于" icon="info">
-            <div className="field">
-              <div className="field-label">启动器版本</div>
-              <div className="field-body muted">
-                HyperZoLauncher {system?.appVersion || '1.0.3'}
+            <div className="settings-about-grid">
+              <div className="settings-about-item">
+                <span>启动器版本</span>
+                <b>HyperZoLauncher {system?.appVersion || '1.0.5'}</b>
               </div>
-            </div>
-            <div className="field">
-              <div className="field-label">运行环境</div>
-              <div className="field-body muted" style={{ fontSize: 11.5 }}>
-                {system ? `${system.os} · ${system.arch}` : '—'}
+              <div className="settings-about-item">
+                <span>运行环境</span>
+                <b>{system ? `${system.os} · ${system.arch}` : '—'}</b>
               </div>
-            </div>
-            <div className="field">
-              <div className="field-label">当前版本</div>
-              <div className="field-body muted">
-                {activeVersion
-                  ? `${activeVersion.id} · ${LOADER_LABEL[activeVersion.loader]}`
-                  : '未选择'}
+              <div className="settings-about-item">
+                <span>当前游戏版本</span>
+                <b title={activeVersion ? `${activeVersion.id} · ${LOADER_LABEL[activeVersion.loader]}` : '未选择'}>
+                  {activeVersion
+                    ? `${activeVersion.id} · ${LOADER_LABEL[activeVersion.loader]}`
+                    : '未选择'}
+                </b>
               </div>
-            </div>
-            <div className="field">
-              <div className="field-label">日志目录</div>
-              <div className="field-body">
+              <div className="settings-about-item">
+                <span>日志目录</span>
                 <button className="btn sm" onClick={() => window.api.log.openFolder()}>
                   <Icon name="folder" size={13} />
                   打开

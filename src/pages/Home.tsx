@@ -3,7 +3,7 @@ import { Icon } from '../components/icons'
 import { AccountAvatar } from '../components/SkinAvatar'
 import { AccountModal, type AccountTab } from '../components/AccountModal'
 import { useStore } from '../store/useStore'
-import { LOADER_LABEL, TYPE_LABEL } from '../utils/format'
+import { LOADER_LABEL } from '../utils/format'
 
 export function Home() {
   const config = useStore((s) => s.config)
@@ -121,8 +121,8 @@ export function Home() {
 
         <div className="hero-stats">
           <div className="hero-stat">
-            <span>版本类型</span>
-            <b>{version ? TYPE_LABEL[version.type] || '自定义' : '—'}</b>
+            <span>游戏版本</span>
+            <b>{version ? version.coreVersion || '未识别' : '—'}</b>
           </div>
           <div className="hero-stat">
             <span>加载器</span>

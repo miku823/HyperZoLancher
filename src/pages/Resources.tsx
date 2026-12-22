@@ -28,6 +28,92 @@ const LOADERS = [
 
 const PAGE_SIZE = 25
 
+function normalizeSearchText(value: string): string {
+  return value.toLowerCase().replace(/[\s_\-./\\]+/g, '')
+}
+
+/** 查询字符是否按顺序出现在目标中，允许中间隔着其他字符 */
+function isSubsequence(query: string, target: string): boolean {
+  let index = 0
+  for (const char of target) {
+    if (char === query[index]) index++
+    if (index >= query.length) return true
+  }
+  return query.length > 0 && index >= query.length
+}
+
+/** Levenshtein 编辑距离，用于容忍少量拼写错误 */
+function editDistance(a: string, b: string): number {
+  let previous = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i]
+    for (let j = 1; j <= b.length; j++) {
+      current[j] = Math.min(
+        current[j - 1] + 1,
+        previous[j] + 1,
+        previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+      )
+    }
+    previous = current
+  }
+  return previous[b.length]
+}
+
+/** 模组搜索评分：精确匹配优先，其次顺序字符匹配，最后容忍少量拼写错误 */
+function fuzzyModScore(query: string, hit: ResourceHit): number {
+  const q = normalizeSearchText(query)
+  if (!q) return 1
+  const title = normalizeSearchText(hit.title)
+  const slug = normalizeSearchText(hit.slug)
+  const chinese = normalizeSearchText(hit.chineseName || '')
+  if (chinese === q) return 11000
+  if (chinese.includes(q)) return 9000
+  if (title === q || slug === q) return 10000
+  if (title.startsWith(q) || slug.startsWith(q)) return 8000
+  const titleAt = title.indexOf(q)
+  const slugAt = slug.indexOf(q)
+  const exactAt = titleAt < 0 ? slugAt : slugAt < 0 ? titleAt : Math.min(titleAt, slugAt)
+  if (exactAt >= 0) return 7000 - Math.min(exactAt, 100)
+  if (normalizeSearchText(hit.description).includes(q)) return 5000
+  if (isSubsequence(q, title) || isSubsequence(q, slug)) {
+    return 4000 - Math.min(title.length + slug.length, 500)
+  }
+  const allowed = q.length <= 4 ? 1 : 2
+  const tokens = `${hit.title} ${hit.slug}`
+    .split(/[^\p{L}\p{N}]+/u)
+    .map(normalizeSearchText)
+    .filter((token) => token && Math.abs(token.length - q.length) <= allowed)
+  let best = 0
+  for (const token of tokens) {
+    const distance = editDistance(q, token)
+    if (distance <= allowed) best = Math.max(best, 2000 - distance * 200)
+  }
+  return best
+}
+
+function rankModHits(query: string, hits: ResourceHit[]): ResourceHit[] {
+  if (!query.trim()) return hits
+  return hits
+    .map((hit) => ({ hit, score: fuzzyModScore(query, hit) }))
+    .sort((a, b) => b.score - a.score || b.hit.downloads - a.hit.downloads)
+    .map((item) => item.hit)
+}
+
+/** 无结果时扩大召回关键词，再由本地模糊比对筛选 */
+function broadModQuery(query: string): string {
+  const compact = normalizeSearchText(query)
+  if (compact.length < 3) return ''
+  const length = Math.min(8, Math.max(2, Math.ceil(compact.length / 2)))
+  return compact.slice(0, length)
+}
+
+/** 与 PCL2 一致：从完整译名中提取放在英文名前的中文标题 */
+function modChineseTitle(chineseName: string): string {
+  if (chineseName.includes(' (')) return chineseName.split(' (')[0]
+  const suffixAt = chineseName.lastIndexOf(' - ')
+  return suffixAt > 0 ? chineseName.slice(0, suffixAt) : chineseName
+}
+
 const SOURCES: Array<{ key: ResourceSource; label: string }> = [
   { key: 'modrinth', label: 'Modrinth' },
   { key: 'curseforge', label: 'CurseForge' },
@@ -185,10 +271,35 @@ export function Resources() {
         loader: type === 'mod' ? loader || undefined : undefined,
         limit: PAGE_SIZE,
       })
-      .then((res) => {
+      .then(async (res) => {
         if (cancelled) return
-        setHits(res.hits)
-        setTotal(res.total)
+        let nextHits = type === 'mod' ? rankModHits(applied, res.hits) : res.hits
+        let nextTotal = res.total
+
+        // 平台搜索没有结果时，扩大关键词召回，再进行本地模糊字符比对
+        const broadQuery = type === 'mod' && applied && !res.hits.length ? broadModQuery(applied) : ''
+        if (broadQuery) {
+          try {
+            const fuzzyRes = await window.api.resources.search({
+              type,
+              source,
+              query: broadQuery,
+              gameVersion: gameVersion || undefined,
+              loader: loader || undefined,
+              limit: PAGE_SIZE,
+            })
+            const matches = rankModHits(applied, fuzzyRes.hits).filter(
+              (hit) => fuzzyModScore(applied, hit) > 0,
+            )
+            nextHits = matches
+            nextTotal = matches.length
+          } catch {
+            // 扩大召回失败时保留原本的“无结果”，不覆盖为网络错误
+          }
+        }
+        if (cancelled) return
+        setHits(nextHits)
+        setTotal(nextTotal)
       })
       .catch((err) => {
         if (cancelled) return
@@ -216,13 +327,22 @@ export function Resources() {
         offset: hits.length,
         limit: PAGE_SIZE,
       })
-      setHits((prev) => [...prev, ...res.hits])
+      setHits((prev) =>
+        type === 'mod' ? rankModHits(applied, [...prev, ...res.hits]) : [...prev, ...res.hits],
+      )
       setTotal(res.total)
     } catch (err) {
       toast((err as Error).message || '加载失败', 'error')
     } finally {
       setLoadingMore(false)
     }
+  }
+
+  function resetFilters() {
+    setQuery('')
+    setApplied('')
+    setGameVersion('')
+    setLoader('')
   }
 
   async function importModpack() {
@@ -451,6 +571,10 @@ export function Resources() {
           <Icon name="search" size={14} />
           搜索
         </button>
+        <button className="btn" title="重置所有筛选" onClick={resetFilters}>
+          <Icon name="refresh" size={14} />
+          重置
+        </button>
       </div>
 
       {progress && <ProgressBar p={progress} />}
@@ -518,6 +642,11 @@ export function Resources() {
                 )}
                 <div className="row-main">
                   <div className="row-name">
+                    {hit.projectType === 'mod' &&
+                      hit.chineseName &&
+                      modChineseTitle(hit.chineseName) !== hit.title && (
+                        <span>{modChineseTitle(hit.chineseName)} · </span>
+                      )}
                     {hit.title}
                     {hit.author && <span className="tag">{hit.author}</span>}
                   </div>

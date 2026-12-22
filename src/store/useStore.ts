@@ -13,7 +13,7 @@ import type {
   SystemInfo,
 } from '../shared/types'
 
-export type PageKey = 'home' | 'versions' | 'mods' | 'resources' | 'settings' | 'logs'
+export type PageKey = 'home' | 'versions' | 'mods' | 'resources' | 'multiplayer' | 'settings' | 'logs'
 
 export interface ToastItem {
   id: number
