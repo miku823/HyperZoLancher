@@ -13,6 +13,7 @@ import {
 import {
   mavenToPath,
   resolveVersionJson,
+  versionJsonPath,
   type RawVersionJson,
 } from './versions'
 import { checkRules } from './rules'
@@ -409,8 +410,17 @@ export async function installFabric(
   reporter.tick(undefined, true)
   await runPool(tasks, 16, (t) => reporter.tick(t.label))
 
+  // 加载器与游戏核心同目录：把合并后的版本信息写回 versions/<mc>/<mc>.json
+  const resolved = resolveVersionJson(gameDir, id)
+  if (!resolved) throw new Error('未能读取 Fabric 版本信息')
+  const merged: Record<string, any> = { ...resolved.json, id: mcVersion }
+  delete merged.inheritsFrom
+  fs.writeFileSync(versionJsonPath(gameDir, mcVersion), JSON.stringify(merged, null, 2), 'utf-8')
+  if (id !== mcVersion) fs.rmSync(dir, { recursive: true, force: true })
+  log('info', `Fabric ${loader} 已合并到版本 ${mcVersion}（加载器与游戏核心同目录）`)
+
   onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
-  return id
+  return mcVersion
 }
 
 export async function ensureVanillaForParent(

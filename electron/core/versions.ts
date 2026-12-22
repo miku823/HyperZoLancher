@@ -40,11 +40,31 @@ export function readVersionJson(gameDir: string, id: string): RawVersionJson | n
 function detectLoader(json: RawVersionJson, id: string): LoaderType {
   const main = (json.mainClass || '').toLowerCase()
   const lower = id.toLowerCase()
-  if (lower.includes('neoforge') || main.includes('neoforge')) return 'neoforge'
-  if (lower.includes('fabric') || main.includes('fabricmc')) return 'fabric'
-  if (lower.includes('quilt') || main.includes('quiltmc')) return 'quilt'
-  if (lower.includes('forge') || main.includes('forge')) return 'forge'
-  if (lower.includes('optifine') || main.includes('optifine')) return 'optifine'
+  // 加载器与游戏核心合并后版本名仍是原版 ID，需要看依赖库与启动参数来判断
+  const libs = (json.libraries || [])
+    .map((l: any) => String(l?.name || '').toLowerCase())
+    .join(' ')
+  const args = JSON.stringify(json.arguments?.game || json.minecraftArguments || '').toLowerCase()
+  if (lower.includes('neoforge') || main.includes('neoforge') || libs.includes('net.neoforged')) {
+    return 'neoforge'
+  }
+  if (lower.includes('fabric') || main.includes('fabricmc') || libs.includes('net.fabricmc')) {
+    return 'fabric'
+  }
+  if (lower.includes('quilt') || main.includes('quiltmc') || libs.includes('org.quiltmc')) {
+    return 'quilt'
+  }
+  if (
+    lower.includes('forge') ||
+    main.includes('forge') ||
+    libs.includes('net.minecraftforge') ||
+    args.includes('forgeclient')
+  ) {
+    return 'forge'
+  }
+  if (lower.includes('optifine') || main.includes('optifine') || libs.includes('optifine')) {
+    return 'optifine'
+  }
   return 'vanilla'
 }
 

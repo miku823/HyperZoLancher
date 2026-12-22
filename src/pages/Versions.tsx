@@ -178,6 +178,7 @@ function InstallModal({ onClose }: { onClose: () => void }) {
   const progress = useStore((s) => s.progress)
   const refreshVersions = useStore((s) => s.refreshVersions)
   const toast = useStore((s) => s.toast)
+  const saveConfig = useStore((s) => s.saveConfig)
   const setProgress = useStore((s) => s.setProgress)
 
   const [tab, setTab] = useState<'vanilla' | 'fabric' | 'forge' | 'neoforge'>('vanilla')
@@ -302,8 +303,10 @@ function InstallModal({ onClose }: { onClose: () => void }) {
     setInstalling('')
     setProgress(null)
     if (res.ok) {
-      toast(`${id} 安装完成`, 'success')
       await refreshVersions()
+      // 安装完成后自动切换到新版本，避免启动时仍使用原来的原版版本
+      if (res.id) await saveConfig({ selectedVersion: res.id })
+      toast(`${res.id || id} 安装完成，已切换到该版本`, 'success')
       onClose()
     } else {
       toast(res.message, 'error')
@@ -323,8 +326,9 @@ function InstallModal({ onClose }: { onClose: () => void }) {
     setInstalling('')
     setProgress(null)
     if (res.ok) {
-      toast(`Fabric ${fabricMc} 安装完成`, 'success')
       await refreshVersions()
+      if (res.id) await saveConfig({ selectedVersion: res.id })
+      toast(`Fabric ${fabricMc} 安装完成，加载器已合并到该版本`, 'success')
       onClose()
     } else {
       toast(res.message, 'error')
@@ -353,8 +357,9 @@ function InstallModal({ onClose }: { onClose: () => void }) {
     setInstalling('')
     setProgress(null)
     if (res.ok) {
-      toast(res.message || `${label} 安装完成`, 'success')
       await refreshVersions()
+      if (res.id) await saveConfig({ selectedVersion: res.id })
+      toast(`${label} ${loaderVer} 安装完成，加载器已合并到该版本`, 'success')
       onClose()
     } else {
       toast(res.message, 'error')

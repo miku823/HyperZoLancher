@@ -16,14 +16,18 @@ import type { DownloadProgress } from './shared/types'
 /** 全局下载进度浮窗：切换页面或关闭下载弹窗后仍能看到实时进度 */
 function DownloadFloat({ p }: { p: DownloadProgress }) {
   const pct = downloadPercent(p)
+  const done = p.stage === 'finish'
+  const failed = p.stage === 'error'
   return (
-    <div className="download-float">
+    <div className={`download-float${done ? ' done' : ''}${failed ? ' failed' : ''}`}>
       <div className="row" style={{ gap: 8, marginBottom: 7 }}>
-        <Icon name="download" size={14} />
+        <Icon name={done ? 'check' : failed ? 'alert' : 'download'} size={14} />
         <span className="grow" style={{ fontSize: 12.5 }}>
-          {p.message || '正在下载…'}
+          {p.message || (done ? '下载完成' : '正在下载…')}
         </span>
-        <b style={{ fontSize: 12 }}>{p.total > 0 || p.bytesTotal ? `${pct}%` : '…'}</b>
+        {!done && !failed && (
+          <b style={{ fontSize: 12 }}>{p.total > 0 || p.bytesTotal ? `${pct}%` : '…'}</b>
+        )}
       </div>
       <div className="progress">
         <div
@@ -31,15 +35,17 @@ function DownloadFloat({ p }: { p: DownloadProgress }) {
           style={{ width: `${pct}%` }}
         />
       </div>
-      <div className="row" style={{ marginTop: 6, fontSize: 11, color: 'var(--text-3)' }}>
-        <span className="grow" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {p.file || ''}
-        </span>
-        <span>
-          {p.speed ? `${formatBytes(p.speed)}/s · ` : ''}
-          {downloadDetail(p)}
-        </span>
-      </div>
+      {!done && !failed && (
+        <div className="row" style={{ marginTop: 6, fontSize: 11, color: 'var(--text-3)' }}>
+          <span className="grow" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {p.file || ''}
+          </span>
+          <span>
+            {p.speed ? `${formatBytes(p.speed)}/s · ` : ''}
+            {downloadDetail(p)}
+          </span>
+        </div>
+      )}
     </div>
   )
 }

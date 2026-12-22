@@ -450,6 +450,9 @@ export function Settings() {
                 onChange={(e) => saveConfig({ javaPath: e.target.value })}
               >
                 <option value="">自动选择（按版本匹配）</option>
+                {config.javaPath && !javas.some((j) => j.path === config.javaPath) && (
+                  <option value={config.javaPath}>已保存的 Java · {config.javaPath}</option>
+                )}
                 {javas.map((j) => (
                   <option key={j.path} value={j.path}>
                     Java {j.major} · {j.vendor} · {javaDirName(j.path)}

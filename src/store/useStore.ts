@@ -64,6 +64,9 @@ interface State {
 
 let toastSeq = 0
 const MAX_LOGS = 3000
+/** 下载完成提示的停留时长（毫秒），模仿 PCL2 的任务完成卡片 */
+const PROGRESS_DONE_HOLD_MS = 3000
+let progressClearTimer: ReturnType<typeof setTimeout> | null = null
 
 export const useStore = create<State>((set, get) => ({
   ready: false,
@@ -197,7 +200,43 @@ export const useStore = create<State>((set, get) => ({
 
   clearLogs: () => set({ logs: [] }),
 
-  setProgress: (progress) => set({ progress }),
+  setProgress: (progress) => {
+    if (progressClearTimer) {
+      clearTimeout(progressClearTimer)
+      progressClearTimer = null
+    }
+    if (progress) {
+      set({ progress })
+      // 主进程直接上报的完成/失败状态同样自动收起，避免进度框一直停留
+      if (progress.stage === 'finish' || progress.stage === 'error') {
+        progressClearTimer = setTimeout(() => {
+          progressClearTimer = null
+          set({ progress: null })
+        }, PROGRESS_DONE_HOLD_MS)
+      }
+      return
+    }
+    const prev = get().progress
+    if (!prev) return
+    // 下载结束后不立刻收起浮窗：先显示完成状态，停留 3 秒再自动消失
+    const failed = prev.stage === 'error'
+    set({
+      progress: {
+        ...prev,
+        stage: failed ? 'error' : 'finish',
+        message: failed ? prev.message || '下载失败' : prev.stage === 'finish' ? prev.message : '下载完成',
+        current: 1,
+        total: 1,
+        speed: 0,
+        file: '',
+        bytesDone: prev.bytesTotal ?? prev.bytesDone,
+      },
+    })
+    progressClearTimer = setTimeout(() => {
+      progressClearTimer = null
+      set({ progress: null })
+    }, PROGRESS_DONE_HOLD_MS)
+  },
   setLaunchProgress: (launchProgress) => set({ launchProgress }),
 
   killGame: async () => {

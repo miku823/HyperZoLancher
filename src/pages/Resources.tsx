@@ -337,6 +337,15 @@ export function Resources() {
 
       {progress && <ProgressBar p={progress} />}
 
+      {type === 'mod' && (
+        <div className="field-desc" style={{ marginBottom: 10 }}>
+          安装目标：
+          {config.selectedVersion
+            ? `当前版本 ${config.selectedVersion} 的 mods 目录（自动识别）`
+            : '未选择版本，将放入全局 mods 目录'}
+        </div>
+      )}
+
       {type === 'modpack' && (
         <div className="field-desc" style={{ marginBottom: 10 }}>
           整合包会自动安装对应的 Minecraft 版本与加载器，并创建独立版本目录（自动版本隔离），存档与模组互不影响。

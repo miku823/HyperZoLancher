@@ -22,7 +22,7 @@ import { friendlyAuthError } from './core/http'
 import { authlibLogin, ensureAuthlibJar, normalizeServer } from './core/auth/authlib'
 import { getSkin, uploadSkin, resetSkin, uploadOfflineAvatar } from './core/skin'
 import type { Account, ResourceSource, ResourceType } from '../src/shared/types'
-import { scanMods, toggleMod, deleteMod, ensureModsDir } from './core/mods'
+import { scanMods, toggleMod, deleteMod } from './core/mods'
 import { log, setLogSink } from './core/log'
 import type { DownloadProgress, LaunchProgress, MemoryOptimizeResult } from '../src/shared/types'
 
@@ -114,6 +114,14 @@ function isModpackVersion(rootDir: string, versionId?: string) {
   return fs.existsSync(path.join(versionsDir(rootDir), versionId, 'modpack.json'))
 }
 
+/** 该版本是否使用独立游戏目录：开启版本隔离、整合包，或已存放该版本自己的模组 */
+function versionOwnDir(rootDir: string, versionId?: string): boolean {
+  if (!versionId) return false
+  if (loadConfig().versionIsolation) return true
+  if (isModpackVersion(rootDir, versionId)) return true
+  return fs.existsSync(path.join(versionsDir(rootDir), versionId, 'mods'))
+}
+
 /** 为 Forge / NeoForge 安装器挑选合适的 Java */
 async function resolveInstallerJava(mcVersion: string): Promise<string> {
   const required = requiredJavaMajor(mcVersion)
@@ -130,13 +138,14 @@ async function resolveInstallerJava(mcVersion: string): Promise<string> {
   return picked.path
 }
 
-/** 模组 / 光影 / 材质包的安装目录（遵循版本隔离） */
+/** 模组 / 光影 / 材质包的安装目录（模组始终跟随当前选择版本） */
 function resourcesTargetDir(type: ResourceType): string {
   const cfg = loadConfig()
   const root = resolveGameDir(cfg.gameDir)
-  const isolated =
-    !!cfg.selectedVersion && (cfg.versionIsolation || isModpackVersion(root, cfg.selectedVersion))
-  const base = isolated ? path.join(versionsDir(root), cfg.selectedVersion) : root
+  const version = cfg.selectedVersion
+  // 模组直接放进所选版本的 mods 目录；光影与材质包遵循版本隔离
+  const perVersion = type === 'mod' ? !!version : versionOwnDir(root, version)
+  const base = perVersion && version ? path.join(versionsDir(root), version) : root
   const sub = type === 'mod' ? 'mods' : type === 'shader' ? 'shaderpacks' : 'resourcepacks'
   return ensureDir(path.join(base, sub))
 }
@@ -351,7 +360,11 @@ function registerIpc() {
     },
   )
 
-  ipcMain.handle('java:detect', async (_e, custom?: string, deep?: boolean) => detectJava(custom, !!deep))
+  ipcMain.handle('java:detect', async (_e, custom?: string, deep?: boolean) => {
+    // 未显式指定时带上已保存的 Java 路径，保证重启后仍能被识别并显示
+    const saved = loadConfig().javaPath
+    return detectJava(custom || saved || undefined, !!deep)
+  })
   ipcMain.handle('java:probe', async (_e, p: string) => probeJava(p))
 
   ipcMain.handle(
@@ -524,8 +537,7 @@ function registerIpc() {
 
     sendLaunchProgress({ stage: 'prepare', message: '正在准备游戏环境…', percent: 18 })
     const javaPath = cfg.versionJava[cfg.selectedVersion] || cfg.javaPath
-    const isolation =
-      cfg.versionIsolation || isModpackVersion(resolveGameDir(cfg.gameDir), cfg.selectedVersion)
+    const isolation = versionOwnDir(resolveGameDir(cfg.gameDir), cfg.selectedVersion)
     const result = await launchGame({
       versionId: cfg.selectedVersion,
       account,
@@ -565,15 +577,15 @@ function registerIpc() {
       timeoutMs: 240000,
       isAlive: isGameRunning,
       onFound: (title) => {
-        log('info', `检测到游戏窗口：${title}`)
-        sendLaunchProgress({ stage: 'window', message: `已检测到游戏窗口：${title}`, percent: 100 })
+        log('info', `已发现游戏窗口：${title}`)
+        sendLaunchProgress({ stage: 'window', message: '游戏已启动', percent: 100 })
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize()
       },
       onTimeout: () => {
         log('warn', '等待游戏窗口超时，启动器保持打开')
         sendLaunchProgress({
           stage: 'window',
-          message: '暂未检测到游戏窗口，启动器将保持打开，可手动最小化。',
+          message: '暂未发现游戏窗口，启动器将保持打开，可手动最小化。',
           percent: 100,
         })
       },
@@ -603,14 +615,14 @@ function registerIpc() {
     await shell.openPath(target)
   })
 
-  ipcMain.handle('mods:list', (_e, gameDir: string | undefined, versionId?: string) =>
-    scanMods(gameDirOf(gameDir), versionId, loadConfig().versionIsolation),
-  )
+  ipcMain.handle('mods:list', (_e, gameDir: string | undefined, versionId?: string) => {
+    const root = gameDirOf(gameDir)
+    return scanMods(root, versionId, versionOwnDir(root, versionId))
+  })
   ipcMain.handle('mods:toggle', (_e, filePath: string, enable: boolean) => toggleMod(undefined, filePath, enable))
   ipcMain.handle('mods:remove', (_e, filePath: string) => deleteMod(filePath))
   ipcMain.handle('mods:openDir', async () => {
-    const cfg = loadConfig()
-    const dir = ensureModsDir(cfg.gameDir, cfg.selectedVersion, cfg.versionIsolation)
+    const dir = resourcesTargetDir('mod')
     await shell.openPath(dir)
   })
 

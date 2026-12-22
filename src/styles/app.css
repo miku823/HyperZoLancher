@@ -354,6 +354,33 @@
   box-shadow: var(--shadow-lg);
 }
 
+/* 下载完成 / 失败状态：停留 3 秒后自动消失 */
+.download-float.done {
+  border-color: rgba(23, 201, 100, 0.5);
+}
+
+.download-float.done .row > svg,
+.download-float.done b {
+  color: var(--green);
+}
+
+.download-float.done .progress-fill {
+  background: var(--green);
+}
+
+.download-float.failed {
+  border-color: rgba(243, 18, 96, 0.5);
+}
+
+.download-float.failed .row > svg,
+.download-float.failed b {
+  color: var(--red);
+}
+
+.download-float.failed .progress-fill {
+  background: var(--red);
+}
+
 /* 游戏启动实时进度 */
 .launch-progress {
   margin-top: 12px;

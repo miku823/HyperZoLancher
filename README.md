@@ -1,10 +1,10 @@
 # HyperZoLauncher
 
-Minecraft 启动器，基于 Electron + React + TypeScript 构建。
+一个 PCL 风格的 Minecraft 启动器，基于 Electron + React + TypeScript 构建。
 支持原版与主流模组加载器安装、正版 / 离线 / 外置登录、Modrinth 与 CurseForge 资源下载、整合包导入以及实时下载与启动进度显示。
 
 - 版本：1.0.0
-- 平台：Windows
+- 平台：Windows（仅提供便携版）
 - 数据独立：便携版所有配置、账号、游戏文件都与 exe 放在同一目录，复制整个文件夹即可迁移
 
 ---
@@ -26,6 +26,7 @@ Minecraft 启动器，基于 Electron + React + TypeScript 构建。
   - Fabric：可选择 Loader 核心版本
   - Forge：可选择核心版本，通过官方安装器安装
   - NeoForge：可选择核心版本，通过官方安装器安装
+  - 加载器安装后会合并到对应游戏核心目录（`versions/<版本>`），与核心共用同一文件夹，启动器根据主类与依赖库自动识别加载器
 - 版本隔离：开启后每个版本使用独立的 `mods`、`saves`、`config` 等目录
 - 版本删除、打开版本目录、缺失主文件提示
 
@@ -35,6 +36,7 @@ Minecraft 启动器，基于 Electron + React + TypeScript 构建。
 - 资源类型：模组、光影、材质包、整合包
 - 支持按 Minecraft 版本与加载器筛选
 - 基于依赖关系自动下载前置模组
+- 下载模组时自动识别当前所选版本，直接安装到该版本的 `mods` 目录
 - 整合包导入：
   - `.mrpack`（Modrinth）
   - 通用 zip 整合包
