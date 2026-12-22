@@ -1,6 +1,6 @@
 # HyperZoLauncher
 
-一个 PCL 风格的 Minecraft 启动器，基于 Electron + React + TypeScript 构建。
+基于 Electron + React + TypeScript 构建。
 支持原版与主流模组加载器安装、正版 / 离线 / 外置登录、Modrinth 与 CurseForge 资源下载、整合包导入以及实时下载与启动进度显示。
 
 - 版本：1.0.0
