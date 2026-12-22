@@ -116,7 +116,7 @@ export async function refreshMicrosoftToken(clientId: string, refreshToken: stri
     }
   }
 
-  // 兼容性回退：与 PCL2 相同，部分 Live 类型应用只能在 login.live.com 刷新
+  // 兼容性回退：部分 Live 类型应用只能在 login.live.com 刷新
   const legacy = await httpFetch('https://login.live.com/oauth20_token.srf', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -215,7 +215,7 @@ export async function loginWithMicrosoft(msAccessToken: string): Promise<{
   const profile: any = await profileRes.json().catch(() => ({}))
   if (!profileRes.ok || !profile.id) throw new Error('获取 Minecraft 档案失败。')
 
-  // 与 PCL2 一致：检查账号是否真的拥有 Java 版（Game Pass 等 entitlement 也算）
+  // 检查账号是否真的拥有 Java 版（Game Pass 等 entitlement 也算）
   try {
     const ent = await httpFetch('https://api.minecraftservices.com/entitlements/mcstore', {
       headers: { Authorization: `Bearer ${auth.access_token}` },

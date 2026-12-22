@@ -4,6 +4,7 @@ import { Sidebar } from './components/Sidebar'
 import { Toasts } from './components/Toasts'
 import { Icon } from './components/icons'
 import { Home } from './pages/Home'
+import { Account } from './pages/Account'
 import { Versions } from './pages/Versions'
 import { Mods } from './pages/Mods'
 import { Resources } from './pages/Resources'
@@ -165,6 +166,7 @@ export default function App() {
         <Sidebar />
         <main className="content">
           {page === 'home' && <Home />}
+          {page === 'account' && <Account />}
           {page === 'versions' && <Versions />}
           {page === 'mods' && <Mods />}
           {page === 'resources' && <Resources />}

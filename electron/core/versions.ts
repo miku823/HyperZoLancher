@@ -164,7 +164,7 @@ export function isStandardVersionId(id: string): boolean {
   )
 }
 
-/** 与 PCL2 一致的版本号提取规则，另补 Alpha / Beta 版本 */
+/** 版本号提取规则，另补 Alpha / Beta 版本 */
 const VERSION_PATTERN =
   /(([1-9][0-9]w[0-9]{2}[a-g])|((1|[2-9][0-9])\.[0-9]+(\.[0-9]+)?(-(pre|rc|snapshot-?)[1-9]*| Pre-Release( [1-9])?)?))(_unobfuscated)?/i
 
@@ -182,7 +182,7 @@ function findGameArgument(json: RawVersionJson, name: string): string {
   return ''
 }
 
-/** 从版本 jar 内嵌的 version.json 读取名称，这是 PCL2 识别自定义命名版本的重要依据 */
+/** 从版本 jar 内嵌的 version.json 读取名称，这是识别自定义命名版本的重要依据 */
 function readJarVersionName(versionDir: string, id: string): string {
   const jarPath = path.join(versionDir, `${id}.jar`)
   if (!fs.existsSync(jarPath)) return ''
@@ -205,7 +205,7 @@ function readJarVersionName(versionDir: string, id: string): string {
 }
 
 /**
- * 按 PCL2 的优先级识别真正的 Minecraft 核心版本：
+ * 按多级元数据优先级识别真正的 Minecraft 核心版本：
  * 安装记录 / clientVersion → HMCL patches → FML 参数 → 继承版本 → 下载地址
  * → 加载器依赖 → jar 字段 → jar 内 version.json → JSON ID → 本地核心比对 → 名称正则。
  */
@@ -276,7 +276,7 @@ function detectCoreVersion(
     if (typeof bySize === 'string') return bySize
   }
 
-  // PCL2 的最后回退：从文件夹名或去除 libraries 后的 JSON 文本提取版本号
+  // 最后回退：从文件夹名或去除 libraries 后的 JSON 文本提取版本号
   const folderMatch = extractVersionName(id)
   if (folderMatch) return folderMatch
   const withoutLibraries = { ...merged }

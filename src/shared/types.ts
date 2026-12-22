@@ -251,7 +251,7 @@ export interface SystemInfo {
   arch: string
   cpu: string
   gameDir: string
-  /** 启动器自身版本号，例如 1.0.8 */
+  /** 启动器自身版本号，例如 1.0.9 */
   appVersion: string
 }
 

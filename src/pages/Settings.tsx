@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Icon } from '../components/icons'
 import { AccountAvatar } from '../components/SkinAvatar'
-import { AccountModal } from '../components/AccountModal'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL, TYPE_LABEL } from '../utils/format'
 import type { LauncherUpdate } from '../shared/types'
@@ -64,6 +63,7 @@ export function Settings() {
   const refreshJava = useStore((s) => s.refreshJava)
   const refreshVersions = useStore((s) => s.refreshVersions)
   const toast = useStore((s) => s.toast)
+  const setPage = useStore((s) => s.setPage)
   const setProgress = useStore((s) => s.setProgress)
 
   const [nameDraft, setNameDraft] = useState(config.playerName)
@@ -81,7 +81,6 @@ export function Settings() {
       ? { ok: true, message: '已保存 API Key，可点击「验证并保存」复查是否仍然有效' }
       : null,
   )
-  const [accountOpen, setAccountOpen] = useState(false)
   const [proxyDraft, setProxyDraft] = useState(config.proxyUrl)
   const [sourceTesting, setSourceTesting] = useState(false)
   const [javaDownloading, setJavaDownloading] = useState(false)
@@ -332,7 +331,7 @@ export function Settings() {
                     : '离线登录模式 · 支持 3-16 位字符'}
                 </div>
               </div>
-              <button className="btn sm" onClick={() => setAccountOpen(true)}>
+              <button className="btn sm" onClick={() => setPage('account')}>
                 <Icon name="user" size={13} />
                 管理账号
               </button>
@@ -812,7 +811,7 @@ export function Settings() {
             <div className="settings-about-grid">
               <div className="settings-about-item">
                 <span>启动器版本</span>
-                <b>HyperZoLauncher {system?.appVersion || '1.0.8'}</b>
+                <b>HyperZoLauncher {system?.appVersion || '1.0.9'}</b>
               </div>
               <div className="settings-about-item">
                 <span>运行环境</span>
@@ -837,8 +836,6 @@ export function Settings() {
           </Section>
         </div>
       </div>
-
-      {accountOpen && <AccountModal onClose={() => setAccountOpen(false)} />}
     </div>
   )
 }

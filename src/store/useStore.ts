@@ -16,6 +16,7 @@ import type {
 
 export type PageKey =
   | 'home'
+  | 'account'
   | 'versions'
   | 'mods'
   | 'resources'
@@ -76,7 +77,7 @@ interface State {
 
 let toastSeq = 0
 const MAX_LOGS = 3000
-/** 下载完成提示的停留时长（毫秒），模仿 PCL2 的任务完成卡片 */
+/** 下载完成提示的停留时长（毫秒） */
 const PROGRESS_DONE_HOLD_MS = 3000
 let progressClearTimer: ReturnType<typeof setTimeout> | null = null
 

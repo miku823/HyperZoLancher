@@ -3,6 +3,7 @@ import { useStore, type PageKey } from '../store/useStore'
 
 const NAV: Array<{ key: PageKey; label: string; icon: string }> = [
   { key: 'home', label: '启动', icon: 'home' },
+  { key: 'account', label: '账号', icon: 'user' },
   { key: 'versions', label: '版本', icon: 'layers' },
   { key: 'mods', label: '模组', icon: 'puzzle' },
   { key: 'resources', label: '资源', icon: 'sparkles' },

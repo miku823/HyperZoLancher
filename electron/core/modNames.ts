@@ -1,15 +1,14 @@
 import wikiEntriesRaw from './WikiEntries.txt?raw'
 import type { ResourceHit, ResourceSource } from '../../src/shared/types'
 
-// 中文名数据源：PCL2 PCLCS/Resource/WikiEntries.txt（MC 百科条目）
-// https://github.com/Meloong-Git/PCL/blob/main/PCLCS/Resource/WikiEntries.txt
+// 中文名数据源：MC 百科条目文本 WikiEntries.txt
 
 interface WikiEntry {
   chineseName: string
   slugs: Partial<Record<ResourceSource, string>>
 }
 
-/** PCL2 内置的 MC 百科中文名数据库，按平台 slug 建立索引 */
+/** 内置的 MC 百科中文名数据库，按平台 slug 建立索引 */
 const entries: WikiEntry[] = []
 const nameMaps: Record<ResourceSource, Map<string, string>> = {
   modrinth: new Map(),
@@ -25,7 +24,7 @@ function capitalizeSlug(slug: string): string {
 function parseWikiEntries(raw: string) {
   const lines = raw.split(/\r?\n/)
   while (lines.length && !lines[lines.length - 1].trim()) lines.pop()
-  lines.pop() // 最后一个非空行是 PCL2 的浏览量编码，不参与中文名解析
+  lines.pop() // 最后一个非空行是浏览量编码，不参与中文名解析
   for (const line of lines) {
     if (!line.trim()) continue
     for (const entryData of line.split('¨')) {
@@ -74,7 +73,7 @@ export function withChineseModNames(hits: ResourceHit[], source: ResourceSource)
   })
 }
 
-/** PCL2 中文搜索思路：从 MC 百科中文名找到对应平台 slug，再转为英文搜索词 */
+/** 中文搜索思路：从 MC 百科中文名找到对应平台 slug，再转为英文搜索词 */
 export function findEnglishModQuery(query: string, source: ResourceSource): string {
   const q = query.trim().toLowerCase()
   if (!q || !/[\u4e00-\u9fff]/.test(q)) return ''

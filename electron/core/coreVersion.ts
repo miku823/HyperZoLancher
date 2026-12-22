@@ -77,7 +77,7 @@ async function publishedClientSha1(entry: RemoteVersion, source: Source): Promis
 }
 
 /**
- * PCL2 元数据识别仍无法确定版本时，通过核心 jar 比对补充识别。
+ * 元数据识别仍无法确定版本时，通过核心 jar 比对补充识别。
  * 先与本地原版 jar 比较 SHA1，再与 Mojang 对应发布版本的客户端 SHA1 比较。
  */
 export async function resolvePublishedCoreVersions(

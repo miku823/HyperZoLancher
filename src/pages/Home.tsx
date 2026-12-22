@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react'
 import { Icon } from '../components/icons'
 import { AccountAvatar } from '../components/SkinAvatar'
-import { AccountModal, type AccountTab } from '../components/AccountModal'
+import { FeatureDrawer } from '../components/FeatureDrawer'
+import { VersionPicker } from '../components/VersionPicker'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL } from '../utils/format'
 
@@ -9,7 +10,6 @@ export function Home() {
   const config = useStore((s) => s.config)
   const versions = useStore((s) => s.versions)
   const javas = useStore((s) => s.javas)
-  const system = useStore((s) => s.system)
   const launching = useStore((s) => s.launching)
   const gameRunning = useStore((s) => s.gameRunning)
   const launchProgress = useStore((s) => s.launchProgress)
@@ -20,9 +20,9 @@ export function Home() {
   const setPage = useStore((s) => s.setPage)
   const accounts = useStore((s) => s.accounts)
   const currentAccountId = useStore((s) => s.currentAccountId)
-  const [accountOpen, setAccountOpen] = useState(false)
   const [killConfirm, setKillConfirm] = useState(false)
-  const [accountTab, setAccountTab] = useState<AccountTab>('offline')
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [pickerOpen, setPickerOpen] = useState(false)
 
   const account = accounts.find((a) => a.id === currentAccountId) || null
   const playerName = account?.name || config.playerName || 'Player'
@@ -47,7 +47,28 @@ export function Home() {
     return javas[0] || null
   }, [javas, config.versionJava, config.javaPath, config.selectedVersion, version])
 
-  const totalGB = system ? (system.totalMemoryMB / 1024).toFixed(0) : '—'
+  const versionText = version
+    ? version.coreVersion && version.coreVersion !== version.id
+      ? `${version.id}（核心 ${version.coreVersion}）`
+      : version.id
+    : '未选择版本'
+
+  const loaderText = version ? LOADER_LABEL[version.loader] : '—'
+
+  /** 运行中再次点击改为「确认结束」，避免误触 */
+  function onLaunchClick() {
+    if (!version || launching) return
+    if (!gameRunning) {
+      launch()
+      return
+    }
+    if (killConfirm) {
+      setKillConfirm(false)
+      killGame()
+    } else {
+      setKillConfirm(true)
+    }
+  }
 
   return (
     <div className="page">
@@ -59,220 +80,140 @@ export function Home() {
           </div>
         </div>
         <div className="page-header-actions">
-          <select
-            className="input"
-            style={{ width: 196 }}
-            value={config.selectedVersion}
-            onChange={(e) => saveConfig({ selectedVersion: e.target.value })}
-          >
-            {versions.length === 0 && <option value="">暂无可用版本</option>}
-            {versions.map((v) => (
-              <option key={v.id} value={v.id}>
-                {v.id}
-                {v.coreVersion && v.coreVersion !== v.id ? `（${v.coreVersion}）` : ''}
-              </option>
-            ))}
-          </select>
           <button className="btn icon" title="刷新版本列表" onClick={() => refreshVersions()}>
             <Icon name="refresh" size={15} />
           </button>
         </div>
       </div>
 
-      <div className="hero">
-        <div className="hero-top">
-          <AccountAvatar accountId={account?.id} name={playerName} size={66} />
-          <div>
-            <div className="hero-name">{playerName}</div>
-            <div className="hero-sub">
-              <Icon name={account?.type === 'microsoft' ? 'check' : 'user'} size={13} />
-              {accountLabel}
-              <span style={{ opacity: 0.45 }}>·</span>
-              {version
-                ? version.coreVersion && version.coreVersion !== version.id
-                  ? `${version.id}（核心 ${version.coreVersion}）`
-                  : version.id
-                : '未选择版本'}
+      <div className="home-layout">
+        {/* 左栏：游戏启动，高度撑满到底部 */}
+        <div className="home-card launch-card">
+          <div className="launch-mark">
+            <Icon name={gameRunning ? 'power' : 'play'} size={22} filled={!gameRunning} />
+          </div>
+          <div className="launch-title">游戏启动</div>
+          {/* 当前版本单独用一层遮罩块展示 */}
+          <div className="version-current">
+            <div className="version-current-name">
+              {config.selectedVersion || '未选择版本'}
+            </div>
+            <div className="version-current-meta">
+              {version ? `${version.coreVersion || version.id} · ${loaderText}` : '尚未安装任何版本'}
+              {activeJava ? ` · Java ${activeJava.major}` : ''}
             </div>
           </div>
-          <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignSelf: 'flex-start' }}>
-            <button
-              className="hero-edit"
-              style={{ marginLeft: 0 }}
-              onClick={() => {
-                setAccountTab('skin')
-                setAccountOpen(true)
-              }}
-            >
-              皮肤
-            </button>
-            <button
-              className="hero-edit"
-              style={{ marginLeft: 0 }}
-              onClick={() => {
-                setAccountTab('offline')
-                setAccountOpen(true)
-              }}
-            >
-              切换账号
-            </button>
-          </div>
+          <button
+            className="version-pick"
+            onClick={() => setPickerOpen(true)}
+            disabled={launching}
+            title="打开版本选择列表"
+          >
+            <Icon name="layers" size={15} />
+            版本选择
+          </button>
+          <button
+            className="btn primary launch-run"
+            disabled={!version || launching}
+            onClick={onLaunchClick}
+          >
+            {launching ? (
+              <>
+                <Icon name="refresh" size={15} className="spin" />
+                启动中
+              </>
+            ) : gameRunning ? (
+              <>
+                <Icon name="power" size={15} />
+                {killConfirm ? '确认结束' : '结束游戏'}
+              </>
+            ) : (
+              <>
+                <Icon name="play" size={15} filled />
+                启动游戏
+              </>
+            )}
+          </button>
         </div>
 
-        <div className="hero-stats">
-          <div className="hero-stat">
-            <span>游戏版本</span>
-            <b>{version ? version.coreVersion || '未识别' : '—'}</b>
-          </div>
-          <div className="hero-stat">
-            <span>加载器</span>
-            <b>{version ? LOADER_LABEL[version.loader] : '—'}</b>
-          </div>
-          <div className="hero-stat">
-            <span>分配内存</span>
-            <b>{config.autoMemory ? '自动' : `${config.memoryMB} MB`}</b>
-          </div>
-          <div className="hero-stat">
-            <span>Java</span>
-            <b>{activeJava ? `Java ${activeJava.major}` : '未检测'}</b>
-          </div>
-        </div>
-      </div>
-
-      <button
-        className="btn-launch"
-        disabled={!version || launching}
-        onClick={() => launch()}
-      >
-        {launching ? (
-          <>
-            <Icon name="refresh" size={19} className="spin" />
-            正在启动…
-          </>
-        ) : gameRunning ? (
-          <>
-            <Icon name="power" size={19} strokeWidth={2.2} />
-            游戏运行中
-          </>
-        ) : (
-          <>
-            <Icon name="play" size={19} filled />
-            启动游戏
-          </>
-        )}
-      </button>
-
-      {gameRunning && (
-        <div className="row" style={{ justifyContent: 'center', marginTop: 10 }}>
-          {killConfirm ? (
-            <>
-              <button
-                className="btn danger"
-                onClick={() => {
-                  setKillConfirm(false)
-                  killGame()
-                }}
-              >
-                <Icon name="power" size={14} />
-                确认结束游戏
-              </button>
-              <button className="btn" onClick={() => setKillConfirm(false)}>
-                取消
-              </button>
-            </>
-          ) : (
-            <button className="btn" onClick={() => setKillConfirm(true)}>
-              <Icon name="power" size={14} />
-              结束游戏
-            </button>
+        {/* 右栏：启动进度在上，账号与功能等大并排贴底 */}
+        <div className="home-side">
+          {launchProgress && (
+            <div className="launch-progress">
+              <div className="row" style={{ gap: 8, marginBottom: 8 }}>
+                <Icon
+                  name={
+                    launchProgress.stage === 'error' || launchProgress.stage === 'exit'
+                      ? 'x'
+                      : launchProgress.stage === 'window'
+                        ? 'check'
+                        : 'refresh'
+                  }
+                  size={15}
+                  className={
+                    launchProgress.stage === 'error' ||
+                    launchProgress.stage === 'exit' ||
+                    launchProgress.stage === 'window'
+                      ? ''
+                      : 'spin'
+                  }
+                />
+                <span className="grow" style={{ fontSize: 12.5 }}>
+                  {launchProgress.message}
+                </span>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  {Math.round(launchProgress.percent)}%
+                </span>
+              </div>
+              <div className="progress">
+                <div
+                  className="progress-fill"
+                  style={{ width: `${Math.min(100, Math.max(0, launchProgress.percent))}%` }}
+                />
+              </div>
+            </div>
           )}
+
+          <div className="home-side-bottom">
+            <button className="home-card logs-card" data-tone="violet" onClick={() => setPage('logs')} title="查看启动输出与错误">
+              <div className="tile-icon">
+                <Icon name="file" size={19} />
+              </div>
+              <div className="box-text">
+                <div className="box-title">日志</div>
+                <div className="box-desc">启动输出与错误</div>
+              </div>
+            </button>
+
+            <button className="home-card account-card" onClick={() => setPage('account')} title="切换当前账号">
+              <AccountAvatar accountId={account?.id} name={playerName} size={40} radius={12} />
+              <div className="box-text">
+                <div className="box-title">账号</div>
+                <div className="box-desc">{playerName}</div>
+                <div className="box-desc">{accountLabel}</div>
+              </div>
+            </button>
+
+            <button
+              className="home-card feature-card"
+              data-tone="slate"
+              onClick={() => setDrawerOpen(true)}
+              title="版本、模组、资源等更多功能"
+            >
+              <div className="tile-icon">
+                <Icon name="sparkles" size={19} />
+              </div>
+              <div className="box-text">
+                <div className="box-title">功能</div>
+                <div className="box-desc">版本、模组与资源</div>
+              </div>
+            </button>
+          </div>
         </div>
-      )}
-
-      {launchProgress && (
-        <div className="launch-progress">
-          <div className="row" style={{ gap: 8, marginBottom: 8 }}>
-            <Icon
-              name={
-                launchProgress.stage === 'error' || launchProgress.stage === 'exit'
-                  ? 'x'
-                  : launchProgress.stage === 'window'
-                    ? 'check'
-                    : 'refresh'
-              }
-              size={15}
-              className={
-                launchProgress.stage === 'error' ||
-                launchProgress.stage === 'exit' ||
-                launchProgress.stage === 'window'
-                  ? ''
-                  : 'spin'
-              }
-            />
-            <span className="grow" style={{ fontSize: 12.5 }}>
-              {launchProgress.message}
-            </span>
-            <span className="muted" style={{ fontSize: 12 }}>
-              {launchProgress.percent}%
-            </span>
-          </div>
-          <div className="progress">
-            <div
-              className="progress-fill"
-              style={{ width: `${Math.min(100, Math.max(0, launchProgress.percent))}%` }}
-            />
-          </div>
-        </div>
-      )}
-
-      <div className="quick-row">
-        <button className="quick-card" onClick={() => window.api.game.openDir()}>
-          <div className="qc-icon">
-            <Icon name="folder" size={15} />
-          </div>
-          <div className="grow">
-            <div className="qc-title">游戏目录</div>
-            <div className="qc-desc">{system?.gameDir || '未设置'}</div>
-          </div>
-        </button>
-
-        <button className="quick-card" onClick={() => setPage('settings')}>
-          <div className="qc-icon">
-            <Icon name="memory" size={15} />
-          </div>
-          <div className="grow">
-            <div className="qc-title">内存分配</div>
-            <div className="qc-desc">
-              {config.autoMemory ? '自动分配' : `${config.memoryMB} MB`} · 共 {totalGB} GB
-            </div>
-          </div>
-        </button>
-
-        <button className="quick-card" onClick={() => setPage('logs')}>
-          <div className="qc-icon">
-            <Icon name="file" size={15} />
-          </div>
-          <div className="grow">
-            <div className="qc-title">运行日志</div>
-            <div className="qc-desc">查看启动输出与错误</div>
-          </div>
-        </button>
-
-        <button
-          className="quick-card"
-          onClick={() => window.api.system.openExternal('https://zh.minecraft.wiki/')}
-        >
-          <div className="qc-icon">
-            <Icon name="info" size={15} />
-          </div>
-          <div className="grow">
-            <div className="qc-title">MC 中文 Wiki</div>
-            <div className="qc-desc">查询方块与游戏机制</div>
-          </div>
-        </button>
       </div>
 
-      {accountOpen && <AccountModal initialTab={accountTab} onClose={() => setAccountOpen(false)} />}
+      {pickerOpen && <VersionPicker onClose={() => setPickerOpen(false)} />}
+      {drawerOpen && <FeatureDrawer onClose={() => setDrawerOpen(false)} />}
     </div>
   )
 }

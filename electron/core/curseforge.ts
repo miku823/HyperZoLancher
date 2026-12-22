@@ -16,7 +16,7 @@ import type {
 const OFFICIAL_API = 'https://api.curseforge.com/v1'
 /** 无 API Key 时使用的公共只读代理（结构与官方 v1 一致），按顺序尝试 */
 const MIRROR_APIS = [
-  // 社区 MCIM 代理，PCL 新版同样使用这类服务
+  // 社区 MCIM 代理，可用于 CurseForge 接口
   'https://mod.mcimirror.top/curseforge/v1',
   'https://api.curse.tools/v1/cf',
 ]

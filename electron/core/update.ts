@@ -146,7 +146,7 @@ export async function checkLauncherUpdate(): Promise<UpdateCheckResult> {
     }
   }
   const rawVersion = String(data.tag_name || data.name || '').trim()
-  // 兼容 1.0.8、v1.0.8、HyperZoLancher-v1.0.8 等 Release 标签
+  // 兼容 1.0.9、v1.0.9、HyperZoLancher-v1.0.9 等 Release 标签
   const version = rawVersion.match(/\d+(?:\.\d+)+/)?.[0] || rawVersion.replace(/^v/i, '')
   if (!version) return { ok: false, message: '发布信息中没有可识别的版本号' }
   if (compareVersion(version, current) <= 0) {

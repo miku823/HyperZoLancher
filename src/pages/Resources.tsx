@@ -108,7 +108,7 @@ function broadModQuery(query: string): string {
   return compact.slice(0, length)
 }
 
-/** 与 PCL2 一致：从完整译名中提取放在英文名前的中文标题 */
+/** 从完整译名中提取放在英文名前的中文标题 */
 function modChineseTitle(chineseName: string): string {
   if (chineseName.includes(' (')) return chineseName.split(' (')[0]
   const suffixAt = chineseName.lastIndexOf(' - ')

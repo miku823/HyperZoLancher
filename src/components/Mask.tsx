@@ -18,10 +18,12 @@ function syncScrollLock() {
 export function Mask({
   onClose,
   style,
+  className,
   children,
 }: {
   onClose?: () => void
   style?: CSSProperties
+  className?: string
   children: ReactNode
 }) {
   useEffect(() => {
@@ -34,7 +36,7 @@ export function Mask({
   }, [])
 
   return createPortal(
-    <div className="mask" style={style} onClick={onClose}>
+    <div className={`mask${className ? ` ${className}` : ''}`} style={style} onClick={onClose}>
       {children}
     </div>,
     document.body,

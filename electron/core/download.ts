@@ -28,7 +28,7 @@ import type {
   RemoteVersion,
 } from '../../src/shared/types'
 
-const UA = 'PlainLauncher/1.0 (PCL-Style Launcher)'
+const UA = 'HyperZoLauncher/1.0'
 
 export type Source = 'official' | 'bmclapi'
 
