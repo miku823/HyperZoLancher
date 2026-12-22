@@ -1,10 +1,10 @@
 # HyperZoLauncher
 
-基于 Electron + React + TypeScript 构建。
+一个 PCL 风格的 Minecraft 启动器，基于 Electron + React + TypeScript 构建。
 支持原版与主流模组加载器安装、正版 / 离线 / 外置登录、Modrinth 与 CurseForge 资源下载、整合包导入以及实时下载与启动进度显示。
 
-- 版本：1.0.1
-- 平台：Windows
+- 版本：1.0.2
+- 平台：Windows（仅提供便携版）
 - 数据独立：便携版所有配置、账号、游戏文件都与 exe 放在同一目录，复制整个文件夹即可迁移
 
 ---
@@ -21,12 +21,16 @@
 
 ### 版本管理
 
-- 原版游戏下载：官方源 / BMCLAPI 镜像可选
+- 原版游戏下载：官方源 / BMCLAPI 镜像可选，安装前可自定义版本名称并检测重名
 - 模组加载器：
   - Fabric：可选择 Loader 核心版本
   - Forge：可选择核心版本，通过官方安装器安装
   - NeoForge：可选择核心版本，通过官方安装器安装
+  - 安装前可自定义版本名称（与游戏核心同规则校验与重名检测）
   - 加载器安装后会合并到对应游戏核心目录（`versions/<版本>`），与核心共用同一文件夹，启动器根据主类与依赖库自动识别加载器
+  - 加载器信息会额外记录在版本目录的 `.loader.json`，核心被重新安装覆盖后仍能自动恢复，不会丢失
+  - 合并完成后自动执行一次后台自检（校验主类、依赖库与客户端 jar，不启动游戏）
+  - Fabric 安装页可选全部 Loader 版本（含测试版），并可选择同时下载 Fabric API 到该版本的 `mods` 目录
 - 版本隔离：开启后每个版本使用独立的 `mods`、`saves`、`config` 等目录
 - 版本删除、打开版本目录、缺失主文件提示
 
@@ -36,7 +40,8 @@
 - 资源类型：模组、光影、材质包、整合包
 - 支持按 Minecraft 版本与加载器筛选
 - 基于依赖关系自动下载前置模组
-- 下载模组时自动识别当前所选版本，直接安装到该版本的 `mods` 目录
+- 下载模组时自动在已安装版本中匹配适配的游戏版本与加载器，安装前确认要写入的 `mods` 文件夹
+- 游戏版本筛选采用「大版本 → 小版本」二级下拉，选择大版本后小版本列表自动更新
 - 整合包导入：
   - `.mrpack`（Modrinth）
   - 通用 zip 整合包
@@ -45,13 +50,14 @@
 ### 启动与运行
 
 - 全量 Java 检测：扫描系统环境变量、注册表、常见安装目录以及便携版 JDK
+- 新版本首次启动自动写入默认选项：简体中文、关闭复述功能，无需手动初始化
 - 按版本自动匹配 Java 版本（Java 8 / 17 / 21 等）
 - 实时启动进度：下载与启动各阶段可见，游戏窗口出现后启动器才最小化
 - 游戏运行中可在启动器内直接结束游戏
 - 实时下载进度浮窗：百分比、速度、已下载 / 总字节数，切换页面后仍然可见
 - 内存优化：EmptyWorkingSet + GC 回收，可选择在游戏启动时自动执行
 
-### 外观
+### 外观（PCL 风格）
 
 - 主题模式：浅色 / 深色 / 跟随系统
 - 自定义主题色
@@ -154,7 +160,7 @@ npm run build
 npm run dist
 ```
 
-产物路径：`release/HyperZoLauncher 1.0.0 便携版.exe`
+产物路径：`release/HyperZoLauncher 1.0.2.exe`
 
 如果 electron-builder 下载二进制文件较慢，可以先设置镜像与缓存目录再执行打包：
 
@@ -172,7 +178,7 @@ node node_modules\electron-builder\cli.js --win portable --publish never
 便携版检测到 `PORTABLE_EXECUTABLE_DIR` 后，会把用户数据目录指向 exe 同级的 `HyperZoLauncher-Data`：
 
 ```
-HyperZoLauncher 1.0.0 便携版.exe
+HyperZoLauncher 1.0.2.exe
 HyperZoLauncher-Data/
 ├─ config.json          # 启动器配置
 ├─ accounts.json        # 账号信息

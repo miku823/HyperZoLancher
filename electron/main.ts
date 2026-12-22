@@ -138,12 +138,12 @@ async function resolveInstallerJava(mcVersion: string): Promise<string> {
   return picked.path
 }
 
-/** 模组 / 光影 / 材质包的安装目录（模组始终跟随当前选择版本） */
-function resourcesTargetDir(type: ResourceType): string {
+/** 模组 / 光影 / 材质包的安装目录（模组按安装时确认的版本目录存放） */
+function resourcesTargetDir(type: ResourceType, targetVersionId?: string): string {
   const cfg = loadConfig()
   const root = resolveGameDir(cfg.gameDir)
-  const version = cfg.selectedVersion
-  // 模组直接放进所选版本的 mods 目录；光影与材质包遵循版本隔离
+  // 模组使用用户确认的版本目录，未指定时沿用当前所选版本
+  const version = type === 'mod' ? targetVersionId || cfg.selectedVersion : cfg.selectedVersion
   const perVersion = type === 'mod' ? !!version : versionOwnDir(root, version)
   const base = perVersion && version ? path.join(versionsDir(root), version) : root
   const sub = type === 'mod' ? 'mods' : type === 'shader' ? 'shaderpacks' : 'resourcepacks'
@@ -252,17 +252,47 @@ function registerIpc() {
     return fetchRemoteManifest(source)
   })
 
+  /**
+   * 校验自定义版本名称：
+   * Windows 不允许 \ / : * ? " < > | ，且文件名不能以点或空格结尾。
+   */
+  function validateVersionName(name: string): string {
+    if (!name) return '版本名称不能为空'
+    if (/[<>:"/\\|?*\x00-\x1f]/.test(name)) {
+      return '版本名称不能包含 \\ / : * ? " < > | 等字符'
+    }
+    if (/[. ]$/.test(name)) return '版本名称不能以点或空格结尾'
+    if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(name)) {
+      return `「${name}」是 Windows 保留名称，请更换`
+    }
+    return ''
+  }
+
   ipcMain.handle(
     'versions:install',
-    async (_e, id: string, gameDir: string | undefined, source: 'official' | 'bmclapi') => {
+    async (
+      _e,
+      id: string,
+      gameDir: string | undefined,
+      source: 'official' | 'bmclapi',
+      name?: string,
+    ) => {
       try {
+        const root = gameDirOf(gameDir)
+        const targetId = (name || '').trim() || id
+        const invalid = validateVersionName(targetId)
+        if (invalid) return { ok: false, message: invalid }
+        if (fs.existsSync(path.join(versionsDir(root), targetId))) {
+          return { ok: false, message: `已存在同名版本「${targetId}」，请修改版本名称` }
+        }
         await installVersion({
           versionId: id,
-          gameDir: gameDirOf(gameDir),
+          gameDir: root,
           source,
           onProgress: sendProgress,
+          targetId,
         })
-        return { ok: true, message: '安装完成', id }
+        return { ok: true, message: '安装完成', id: targetId }
       } catch (err) {
         log('error', `安装失败：${(err as Error).message}`)
         return { ok: false, message: `安装失败：${(err as Error).message}` }
@@ -278,9 +308,17 @@ function registerIpc() {
       loader: string | undefined,
       gameDir: string | undefined,
       source: 'official' | 'bmclapi',
+      name?: string,
     ) => {
       try {
-        const id = await installFabric(gameDirOf(gameDir), mc, loader, source, sendProgress)
+        const root = gameDirOf(gameDir)
+        const targetId = (name || '').trim() || mc
+        const invalid = validateVersionName(targetId)
+        if (invalid) return { ok: false, message: invalid }
+        if (targetId !== mc && fs.existsSync(path.join(versionsDir(root), targetId))) {
+          return { ok: false, message: `已存在同名版本「${targetId}」，请修改版本名称` }
+        }
+        const id = await installFabric(root, mc, loader, source, sendProgress, targetId)
         return { ok: true, message: '安装完成', id }
       } catch (err) {
         log('error', `Fabric 安装失败：${(err as Error).message}`)
@@ -294,7 +332,10 @@ function registerIpc() {
       const data = await fetchJson<Array<{ loader: { version: string; stable: boolean } }>>(
         `${hosts('official').fabricMeta}/versions/loader/${mc}`,
       )
-      return data.filter((d) => d.loader.stable).map((d) => d.loader.version)
+      // 稳定版排前面，同时提供全部版本（含快照/测试版）供选择
+      return data
+        .map((d) => ({ version: d.loader.version, stable: !!d.loader.stable }))
+        .sort((a, b) => Number(b.stable) - Number(a.stable) || b.version.localeCompare(a.version))
     } catch {
       return []
     }
@@ -320,16 +361,31 @@ function registerIpc() {
 
   ipcMain.handle(
     'versions:installForge',
-    async (_e, mc: string, version: string | undefined, gameDir: string | undefined, source: 'official' | 'bmclapi') => {
+    async (
+      _e,
+      mc: string,
+      version: string | undefined,
+      gameDir: string | undefined,
+      source: 'official' | 'bmclapi',
+      name?: string,
+    ) => {
       try {
+        const root = gameDirOf(gameDir)
+        const targetId = (name || '').trim() || mc
+        const invalid = validateVersionName(targetId)
+        if (invalid) return { ok: false, message: invalid }
+        if (targetId !== mc && fs.existsSync(path.join(versionsDir(root), targetId))) {
+          return { ok: false, message: `已存在同名版本「${targetId}」，请修改版本名称` }
+        }
         const javaPath = await resolveInstallerJava(mc)
         const id = await installForge({
           mc,
           version,
-          gameDir: gameDirOf(gameDir),
+          gameDir: root,
           javaPath,
           source,
           onProgress: sendProgress,
+          targetId,
         })
         return { ok: true, message: `Forge 安装完成：${id}`, id }
       } catch (err) {
@@ -341,16 +397,31 @@ function registerIpc() {
 
   ipcMain.handle(
     'versions:installNeoForge',
-    async (_e, mc: string, version: string | undefined, gameDir: string | undefined, source: 'official' | 'bmclapi') => {
+    async (
+      _e,
+      mc: string,
+      version: string | undefined,
+      gameDir: string | undefined,
+      source: 'official' | 'bmclapi',
+      name?: string,
+    ) => {
       try {
+        const root = gameDirOf(gameDir)
+        const targetId = (name || '').trim() || mc
+        const invalid = validateVersionName(targetId)
+        if (invalid) return { ok: false, message: invalid }
+        if (targetId !== mc && fs.existsSync(path.join(versionsDir(root), targetId))) {
+          return { ok: false, message: `已存在同名版本「${targetId}」，请修改版本名称` }
+        }
         const javaPath = await resolveInstallerJava(mc)
         const id = await installNeoForge({
           mc,
           version,
-          gameDir: gameDirOf(gameDir),
+          gameDir: root,
           javaPath,
           source,
           onProgress: sendProgress,
+          targetId,
         })
         return { ok: true, message: `NeoForge 安装完成：${id}`, id }
       } catch (err) {
@@ -421,6 +492,7 @@ function registerIpc() {
         source?: ResourceSource
         gameVersion?: string
         loader?: string
+        targetVersionId?: string
       },
     ) => {
       try {
@@ -456,7 +528,7 @@ function registerIpc() {
           if (result.ok && result.versionId) saveConfig({ selectedVersion: result.versionId })
           return { ok: result.ok, message: result.message, id: result.versionId }
         }
-        const destDir = resourcesTargetDir(args.type)
+        const destDir = resourcesTargetDir(args.type, args.targetVersionId)
         const { filePath } =
           args.source === 'curseforge'
             ? await cfDownloadResource({

@@ -2,8 +2,21 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { APP_DIR, ensureDir, resolveGameDir, versionsDir } from './paths'
-import { downloadFile, ensureVanillaForParent, fetchJson, fetchText, type Source } from './download'
-import { resolveVersionJson, scanVersions, versionJsonPath } from './versions'
+import {
+  downloadFile,
+  ensureVanillaForParent,
+  fetchJson,
+  fetchText,
+  installVersion,
+  type Source,
+} from './download'
+import {
+  resolveVersionJson,
+  scanVersions,
+  selfCheckVersion,
+  versionJsonPath,
+  writeLoaderSidecar,
+} from './versions'
 import { log } from './log'
 import type { DownloadProgress } from '../../src/shared/types'
 
@@ -158,16 +171,29 @@ function versionSnapshot(gameDir: string): Set<string> {
  * 合并后的完整版本信息直接写回 versions/<mc>/<mc>.json，
  * 使模组加载器与游戏核心处于同一目录，启动时由启动器自动识别加载器。
  */
-export function mergeLoaderIntoCore(gameDir: string, mc: string, loaderId: string): string {  if (!loaderId || loaderId === mc) return mc
+export function mergeLoaderIntoCore(
+  gameDir: string,
+  mc: string,
+  loaderId: string,
+  loader: 'forge' | 'neoforge',
+  targetId?: string,
+): string {
+  const target = (targetId || '').trim() || mc
+  if (!loaderId || loaderId === target) return target
   const resolved = resolveVersionJson(gameDir, loaderId)
   if (!resolved) throw new Error('未能读取新安装的加载器版本信息')
-  const merged: Record<string, any> = { ...resolved.json, id: mc }
+  const merged: Record<string, any> = { ...resolved.json, id: target }
   // 合并后的文件不再继承，避免指向自身导致递归
   delete merged.inheritsFrom
-  fs.writeFileSync(versionJsonPath(gameDir, mc), JSON.stringify(merged, null, 2), 'utf-8')
+  fs.writeFileSync(versionJsonPath(gameDir, target), JSON.stringify(merged, null, 2), 'utf-8')
+  // 记录加载器信息：核心被重新安装覆盖时可自动恢复，不会出现加载器丢失
+  writeLoaderSidecar(gameDir, target, { loader, version: loaderId, json: merged })
   // 删除独立的加载器版本目录
   fs.rmSync(path.join(versionsDir(gameDir), loaderId), { recursive: true, force: true })
-  return mc
+  // 后台静默自检：不启动游戏，只校验合并结果
+  const check = selfCheckVersion(gameDir, target)
+  log(check.ok ? 'info' : 'warn', `加载器自检：${check.message}`)
+  return target
 }
 
 /** 依次尝试多个镜像下载同一个文件 */
@@ -197,6 +223,8 @@ export interface LoaderInstallOptions {
   javaPath: string
   source: Source
   onProgress: (p: DownloadProgress) => void
+  /** 自定义版本名称（版本文件夹名），默认使用游戏核心版本号 */
+  targetId?: string
 }
 
 /** 安装 Forge：下载官方安装器并以 --installClient 方式安装到游戏目录 */
@@ -216,7 +244,18 @@ export async function installForge(opts: LoaderInstallOptions): Promise<string> 
   }
 
   opts.onProgress({ stage: 'installer', message: `准备安装 Forge ${version}…`, current: 0, total: 0 })
+  const targetId = (opts.targetId || '').trim() || opts.mc
   await ensureVanillaForParent(gameDir, opts.mc, opts.source, opts.onProgress)
+  if (targetId !== opts.mc) {
+    // 自定义名称：在该名称下准备完整的原版核心（json + 客户端 jar）
+    await installVersion({
+      versionId: opts.mc,
+      gameDir,
+      source: opts.source,
+      onProgress: opts.onProgress,
+      targetId,
+    })
+  }
   ensureLauncherProfiles(gameDir)
 
   const fileName = `forge-${opts.mc}-${version}-installer.jar`
@@ -245,7 +284,7 @@ export async function installForge(opts: LoaderInstallOptions): Promise<string> 
   const before = versionSnapshot(gameDir)
   await runInstaller(opts.javaPath, dest, gameDir, `Forge ${version}`, opts.onProgress)
   const loaderId = findNewVersion(before, gameDir, opts.mc)
-  const id = mergeLoaderIntoCore(gameDir, opts.mc, loaderId)
+  const id = mergeLoaderIntoCore(gameDir, opts.mc, loaderId, 'forge', targetId)
   log('info', `Forge ${opts.mc}-${version} 安装完成，已合并到版本 ${id}（加载器与游戏核心同目录）`)
   opts.onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
   return id
@@ -271,7 +310,18 @@ export async function installNeoForge(opts: LoaderInstallOptions): Promise<strin
   const urls = NEOFORGE_MAVENS.map((base) => `${base}/${rel}`)
 
   opts.onProgress({ stage: 'installer', message: `准备安装 NeoForge ${version}…`, current: 0, total: 0 })
+  const targetId = (opts.targetId || '').trim() || opts.mc
   await ensureVanillaForParent(gameDir, opts.mc, opts.source, opts.onProgress)
+  if (targetId !== opts.mc) {
+    // 自定义名称：在该名称下准备完整的原版核心（json + 客户端 jar）
+    await installVersion({
+      versionId: opts.mc,
+      gameDir,
+      source: opts.source,
+      onProgress: opts.onProgress,
+      targetId,
+    })
+  }
   ensureLauncherProfiles(gameDir)
 
   if (!fs.existsSync(dest)) {
@@ -293,7 +343,7 @@ export async function installNeoForge(opts: LoaderInstallOptions): Promise<strin
   const before = versionSnapshot(gameDir)
   await runInstaller(opts.javaPath, dest, gameDir, `NeoForge ${version}`, opts.onProgress)
   const loaderId = findNewVersion(before, gameDir, opts.mc)
-  const id = mergeLoaderIntoCore(gameDir, opts.mc, loaderId)
+  const id = mergeLoaderIntoCore(gameDir, opts.mc, loaderId, 'neoforge', targetId)
   log('info', `NeoForge ${version} 安装完成，已合并到版本 ${id}（加载器与游戏核心同目录）`)
   opts.onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
   return id

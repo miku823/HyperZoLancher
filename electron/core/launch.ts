@@ -230,12 +230,39 @@ export function killGame() {
   }
 }
 
+/**
+ * 首次进入某个游戏目录前写入默认选项：
+ * 简体中文 + 关闭复述功能，避免每个新版本都要重新初始化设置。
+ */
+export function ensureDefaultGameOptions(gameDir: string): void {
+  const p = path.join(gameDir, 'options.txt')
+  const defaults: Record<string, string> = { lang: 'zh_cn', narrator: '0' }
+  try {
+    if (!fs.existsSync(p)) {
+      const text = Object.entries(defaults).map(([k, v]) => `${k}:${v}`).join('\n')
+      fs.writeFileSync(p, `${text}\n`, 'utf-8')
+      return
+    }
+    const lines = fs.readFileSync(p, 'utf-8').split(/\r?\n/)
+    const keys = new Set(lines.map((line) => line.split(':')[0]))
+    const missing = Object.entries(defaults).filter(([k]) => !keys.has(k))
+    if (missing.length) {
+      const text = missing.map(([k, v]) => `${k}:${v}`).join('\n')
+      const body = fs.readFileSync(p, 'utf-8').replace(/\s+$/, '')
+      fs.writeFileSync(p, `${body ? `${body}\n` : ''}${text}\n`, 'utf-8')
+    }
+  } catch {
+    /* 写入失败时交给游戏自行生成 */
+  }
+}
+
 export async function launchGame(opts: LaunchOptions): Promise<LaunchResult> {
   const rootDir = resolveGameDir(opts.gameDir)
   const gameDir = opts.versionIsolation
     ? isolatedGameDir(rootDir, opts.versionId)
     : rootDir
   ensureDir(gameDir)
+  ensureDefaultGameOptions(gameDir)
 
   const resolved = resolveVersionJson(rootDir, opts.versionId)
   if (!resolved) {

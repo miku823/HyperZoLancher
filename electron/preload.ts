@@ -34,16 +34,17 @@ const api: LauncherApi = {
     list: (gameDir) => ipcRenderer.invoke('versions:list', gameDir),
     remove: (gameDir, id) => ipcRenderer.invoke('versions:remove', gameDir, id),
     manifest: (source) => ipcRenderer.invoke('versions:manifest', source),
-    install: (id, gameDir, source) => ipcRenderer.invoke('versions:install', id, gameDir, source),
-    installFabric: (mc, loader, gameDir, source) =>
-      ipcRenderer.invoke('versions:installFabric', mc, loader, gameDir, source),
+    install: (id, gameDir, source, name) =>
+      ipcRenderer.invoke('versions:install', id, gameDir, source, name),
+    installFabric: (mc, loader, gameDir, source, name) =>
+      ipcRenderer.invoke('versions:installFabric', mc, loader, gameDir, source, name),
     fabricLoaders: (mc) => ipcRenderer.invoke('versions:fabricLoaders', mc),
     forgeVersions: (mc) => ipcRenderer.invoke('versions:forgeVersions', mc),
     neoforgeVersions: (mc) => ipcRenderer.invoke('versions:neoforgeVersions', mc),
-    installForge: (mc, version, gameDir, source) =>
-      ipcRenderer.invoke('versions:installForge', mc, version, gameDir, source),
-    installNeoForge: (mc, version, gameDir, source) =>
-      ipcRenderer.invoke('versions:installNeoForge', mc, version, gameDir, source),
+    installForge: (mc, version, gameDir, source, name) =>
+      ipcRenderer.invoke('versions:installForge', mc, version, gameDir, source, name),
+    installNeoForge: (mc, version, gameDir, source, name) =>
+      ipcRenderer.invoke('versions:installNeoForge', mc, version, gameDir, source, name),
   },
   java: {
     detect: (custom, deep) => ipcRenderer.invoke('java:detect', custom, deep),

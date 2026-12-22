@@ -596,7 +596,7 @@ export function Settings() {
           <Section title="关于" icon="info">
             <div className="field">
               <div className="field-label">启动器版本</div>
-              <div className="field-body muted">HyperZoLauncher 1.0.0</div>
+              <div className="field-body muted">HyperZoLauncher 1.0.2</div>
             </div>
             <div className="field">
               <div className="field-label">运行环境</div>

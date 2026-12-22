@@ -13,7 +13,9 @@ import {
 import {
   mavenToPath,
   resolveVersionJson,
+  selfCheckVersion,
   versionJsonPath,
+  writeLoaderSidecar,
   type RawVersionJson,
 } from './versions'
 import { checkRules } from './rules'
@@ -226,6 +228,8 @@ export interface InstallOptions {
   gameDir?: string
   source: Source
   onProgress: (p: DownloadProgress) => void
+  /** 自定义版本名称（版本文件夹名），默认使用原版版本号 */
+  targetId?: string
 }
 
 /** 完整安装一个原版版本 */
@@ -233,14 +237,31 @@ export async function installVersion(opts: InstallOptions): Promise<void> {
   const gameDir = resolveGameDir(opts.gameDir)
   const { versionId, source, onProgress } = opts
   const h = hosts(source)
+  const targetId = (opts.targetId || '').trim() || versionId
 
+  const srcDir = path.join(versionsDir(gameDir), versionId)
+  const srcExisted = fs.existsSync(srcDir)
   const merged = await ensureVersionJson(gameDir, versionId, source, onProgress)
+
+  let verDir: string
+  if (targetId !== versionId) {
+    // 自定义名称：把版本信息写到新名称的文件夹里
+    verDir = ensureDir(path.join(versionsDir(gameDir), targetId))
+    fs.writeFileSync(
+      path.join(verDir, `${targetId}.json`),
+      JSON.stringify({ ...merged, id: targetId }, null, 2),
+      'utf-8',
+    )
+    // 清理仅为获取版本信息而创建的临时原版目录，避免出现重复条目
+    if (!srcExisted && fs.existsSync(srcDir)) fs.rmSync(srcDir, { recursive: true, force: true })
+  } else {
+    verDir = ensureDir(srcDir)
+  }
   const libRoot = ensureDir(librariesDir(gameDir))
-  const verDir = ensureDir(path.join(versionsDir(gameDir), versionId))
 
   // ---- 1. 客户端 jar ----
   const client = merged.downloads?.client
-  const jarPath = path.join(verDir, `${versionId}.jar`)
+  const jarPath = path.join(verDir, `${targetId}.jar`)
   if (client?.url && !fs.existsSync(jarPath)) {
     onProgress({ stage: 'client', message: '下载客户端主文件…', current: 0, total: 1 })
     await downloadFile(client.url, jarPath, 3, 300000, undefined, (done, total, speed) => {
@@ -252,7 +273,7 @@ export async function installVersion(opts: InstallOptions): Promise<void> {
         bytesDone: done,
         bytesTotal: total,
         speed,
-        file: `${versionId}.jar`,
+        file: `${targetId}.jar`,
       })
     })
     onProgress({ stage: 'client', message: '下载客户端主文件…', current: 1, total: 1 })
@@ -370,6 +391,7 @@ export async function installFabric(
   loaderVersion: string | undefined,
   source: Source,
   onProgress: (p: DownloadProgress) => void,
+  targetId?: string,
 ): Promise<string> {
   const gameDir = resolveGameDir(gameDirInput)
   const meta = hosts(source).fabricMeta
@@ -387,6 +409,11 @@ export async function installFabric(
 
   // 先确保原版父版本已安装
   await ensureVanillaForParent(gameDir, mcVersion, source, onProgress)
+  const target = (targetId || '').trim() || mcVersion
+  if (target !== mcVersion) {
+    // 自定义名称：在该名称下准备完整的原版核心（json + 客户端 jar）
+    await installVersion({ versionId: mcVersion, gameDir, source, onProgress, targetId: target })
+  }
 
   const dir = ensureDir(path.join(versionsDir(gameDir), id))
   fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify(profile, null, 2), 'utf-8')
@@ -410,17 +437,20 @@ export async function installFabric(
   reporter.tick(undefined, true)
   await runPool(tasks, 16, (t) => reporter.tick(t.label))
 
-  // 加载器与游戏核心同目录：把合并后的版本信息写回 versions/<mc>/<mc>.json
+  // 加载器与游戏核心同目录：把合并后的版本信息写回 versions/<target>/<target>.json
   const resolved = resolveVersionJson(gameDir, id)
   if (!resolved) throw new Error('未能读取 Fabric 版本信息')
-  const merged: Record<string, any> = { ...resolved.json, id: mcVersion }
+  const merged: Record<string, any> = { ...resolved.json, id: target }
   delete merged.inheritsFrom
-  fs.writeFileSync(versionJsonPath(gameDir, mcVersion), JSON.stringify(merged, null, 2), 'utf-8')
-  if (id !== mcVersion) fs.rmSync(dir, { recursive: true, force: true })
-  log('info', `Fabric ${loader} 已合并到版本 ${mcVersion}（加载器与游戏核心同目录）`)
+  fs.writeFileSync(versionJsonPath(gameDir, target), JSON.stringify(merged, null, 2), 'utf-8')
+  writeLoaderSidecar(gameDir, target, { loader: 'fabric', version: loader, json: merged })
+  if (id !== target) fs.rmSync(dir, { recursive: true, force: true })
+  const check = selfCheckVersion(gameDir, target)
+  log(check.ok ? 'info' : 'warn', `加载器自检：${check.message}`)
+  log('info', `Fabric ${loader} 已合并到版本 ${target}（加载器与游戏核心同目录）`)
 
   onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
-  return mcVersion
+  return target
 }
 
 export async function ensureVanillaForParent(

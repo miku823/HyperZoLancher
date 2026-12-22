@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Icon } from '../components/icons'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL, LOADER_SHORT, TYPE_LABEL, formatDate, downloadPercent, downloadDetail, formatBytes } from '../utils/format'
-import type { DownloadProgress, RemoteVersion } from '../shared/types'
+import type { DownloadProgress, RemoteVersion, ResourceVersion } from '../shared/types'
 
 const STAGE_LABEL: Record<string, string> = {
   prepare: '准备中',
@@ -176,6 +176,7 @@ export function Versions() {
 function InstallModal({ onClose }: { onClose: () => void }) {
   const config = useStore((s) => s.config)
   const progress = useStore((s) => s.progress)
+  const versions = useStore((s) => s.versions)
   const refreshVersions = useStore((s) => s.refreshVersions)
   const toast = useStore((s) => s.toast)
   const saveConfig = useStore((s) => s.saveConfig)
@@ -188,11 +189,40 @@ function InstallModal({ onClose }: { onClose: () => void }) {
   const [q, setQ] = useState('')
   const [typeFilter, setTypeFilter] = useState<'release' | 'all'>('release')
   const [installing, setInstalling] = useState('')
+  // 安装前可修改版本名称（原版与所有模组加载器通用）
+  const [rename, setRename] = useState<{
+    kind: 'vanilla' | 'fabric' | 'forge' | 'neoforge'
+    mc: string
+    name: string
+  } | null>(null)
+
+  /** 校验自定义版本名称，返回错误信息，空字符串表示合法 */
+  function nameIssue(value: string, kind: 'vanilla' | 'fabric' | 'forge' | 'neoforge', mc: string): string {
+    const name = value.trim()
+    if (!name) return '版本名称不能为空'
+    if (/[<>:"/\\|?*\x00-\x1f]/.test(name)) {
+      return '版本名称不能包含 \\ / : * ? " < > | 等字符'
+    }
+    if (/[. ]$/.test(name)) return '版本名称不能以点或空格结尾'
+    if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(name)) {
+      return `「${name}」是 Windows 保留名称，请更换`
+    }
+    // 加载器默认合并进同名游戏核心，允许同名；其余情况禁止重名
+    if (kind !== 'vanilla' && name === mc) return ''
+    if (versions.some((v) => v.id === name)) return '已存在同名版本，请修改版本名称'
+    return ''
+  }
 
   const [fabricMc, setFabricMc] = useState('')
   const [fabricLoader, setFabricLoader] = useState('')
-  const [fabricLoaderList, setFabricLoaderList] = useState<string[]>([])
+  const [fabricLoaderList, setFabricLoaderList] = useState<Array<{ version: string; stable: boolean }>>([])
   const [fabricLoaderLoading, setFabricLoaderLoading] = useState(false)
+
+  // Fabric API：安装 Fabric 时可一并下载到该版本的 mods 目录
+  const [fabricApiOn, setFabricApiOn] = useState(true)
+  const [fabricApiVer, setFabricApiVer] = useState('')
+  const [fabricApiList, setFabricApiList] = useState<ResourceVersion[]>([])
+  const [fabricApiLoading, setFabricApiLoading] = useState(false)
 
   const [loaderMc, setLoaderMc] = useState('')
   const [loaderVer, setLoaderVer] = useState('')
@@ -241,13 +271,38 @@ function InstallModal({ onClose }: { onClose: () => void }) {
       .then((list) => {
         if (cancelled) return
         setFabricLoaderList(list)
-        setFabricLoader(list[0] || '')
+        setFabricLoader(list[0]?.version || '')
       })
       .catch(() => {
         if (!cancelled) setFabricLoaderList([])
       })
       .finally(() => {
         if (!cancelled) setFabricLoaderLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [tab, fabricMc])
+
+  // Fabric API 版本列表（来自 Modrinth，按 Minecraft 版本与 Fabric 加载器筛选）
+  useEffect(() => {
+    if (tab !== 'fabric' || !fabricMc) return
+    let cancelled = false
+    setFabricApiLoading(true)
+    setFabricApiList([])
+    setFabricApiVer('')
+    window.api.resources
+      .versions('fabric-api', fabricMc, 'fabric', 'modrinth')
+      .then((list) => {
+        if (cancelled) return
+        setFabricApiList(list)
+        setFabricApiVer(list[0]?.id || '')
+      })
+      .catch(() => {
+        if (!cancelled) setFabricApiList([])
+      })
+      .finally(() => {
+        if (!cancelled) setFabricApiLoading(false)
       })
     return () => {
       cancelled = true
@@ -296,10 +351,15 @@ function InstallModal({ onClose }: { onClose: () => void }) {
     return list.slice(0, 200)
   }, [manifest, typeFilter, q])
 
-  async function installVanilla(id: string) {
+  async function installVanilla(id: string, name?: string) {
     setInstalling(id)
     setProgress({ stage: 'prepare', message: '准备安装…', current: 0, total: 0 })
-    const res = await window.api.versions.install(id, config.gameDir || undefined, config.downloadSource)
+    const res = await window.api.versions.install(
+      id,
+      config.gameDir || undefined,
+      config.downloadSource,
+      name,
+    )
     setInstalling('')
     setProgress(null)
     if (res.ok) {
@@ -313,7 +373,7 @@ function InstallModal({ onClose }: { onClose: () => void }) {
     }
   }
 
-  async function installFabric() {
+  async function installFabric(name?: string) {
     if (!fabricMc) return
     setInstalling('fabric')
     setProgress({ stage: 'prepare', message: '准备安装 Fabric…', current: 0, total: 0 })
@@ -322,6 +382,7 @@ function InstallModal({ onClose }: { onClose: () => void }) {
       fabricLoader.trim() || undefined,
       config.gameDir || undefined,
       config.downloadSource,
+      name,
     )
     setInstalling('')
     setProgress(null)
@@ -329,13 +390,34 @@ function InstallModal({ onClose }: { onClose: () => void }) {
       await refreshVersions()
       if (res.id) await saveConfig({ selectedVersion: res.id })
       toast(`Fabric ${fabricMc} 安装完成，加载器已合并到该版本`, 'success')
+      // 可选：同时下载 Fabric API 到该版本的 mods 目录
+      if (fabricApiOn && fabricApiVer) {
+        setProgress({ stage: 'resource', message: '下载 Fabric API…', current: 0, total: 0 })
+        try {
+          const api = await window.api.resources.install({
+            projectId: 'fabric-api',
+            versionId: fabricApiVer,
+            type: 'mod',
+            source: 'modrinth',
+            gameVersion: fabricMc,
+            loader: 'fabric',
+            targetVersionId: res.id,
+          })
+          if (api.ok) toast('Fabric API 已下载到该版本 mods 目录', 'success')
+          else toast(`Fabric API 下载失败：${api.message}`, 'error')
+        } catch (err) {
+          toast(`Fabric API 下载失败：${(err as Error).message}`, 'error')
+        } finally {
+          setProgress(null)
+        }
+      }
       onClose()
     } else {
       toast(res.message, 'error')
     }
   }
 
-  async function installForgeLike() {
+  async function installForgeLike(name?: string) {
     if (!loaderMc || !loaderVer) return
     const label = tab === 'forge' ? 'Forge' : 'NeoForge'
     setInstalling(tab)
@@ -347,12 +429,14 @@ function InstallModal({ onClose }: { onClose: () => void }) {
             loaderVer,
             config.gameDir || undefined,
             config.downloadSource,
+            name,
           )
         : await window.api.versions.installNeoForge(
             loaderMc,
             loaderVer,
             config.gameDir || undefined,
             config.downloadSource,
+            name,
           )
     setInstalling('')
     setProgress(null)
@@ -454,7 +538,7 @@ function InstallModal({ onClose }: { onClose: () => void }) {
                       <button
                         className="btn sm primary"
                         disabled={!!installing}
-                        onClick={() => installVanilla(v.id)}
+                        onClick={() => setRename({ kind: 'vanilla', mc: v.id, name: v.id })}
                       >
                         {installing === v.id ? (
                           <>
@@ -504,20 +588,48 @@ function InstallModal({ onClose }: { onClose: () => void }) {
                       <option value="">暂无版本，安装时自动选择稳定版</option>
                     )}
                     {fabricLoaderList.map((v) => (
-                      <option key={v} value={v}>
-                        Fabric Loader {v}
+                      <option key={v.version} value={v.version}>
+                        Fabric Loader {v.version}
+                        {v.stable ? '' : '（测试版）'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="field">
+                <div className="field-label">Fabric API</div>
+                <div className="field-body">
+                  <button
+                    className={`switch${fabricApiOn ? ' on' : ''}`}
+                    title={fabricApiOn ? '点击关闭同时下载 Fabric API' : '点击开启同时下载 Fabric API'}
+                    onClick={() => setFabricApiOn(!fabricApiOn)}
+                  />
+                  <select
+                    className="input"
+                    value={fabricApiVer}
+                    disabled={!fabricApiOn || fabricApiLoading}
+                    onChange={(e) => setFabricApiVer(e.target.value)}
+                  >
+                    {fabricApiLoading && <option value="">正在获取 Fabric API 版本…</option>}
+                    {!fabricApiLoading && fabricApiList.length === 0 && (
+                      <option value="">该版本暂无 Fabric API</option>
+                    )}
+                    {fabricApiList.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        Fabric API {v.versionNumber}
                       </option>
                     ))}
                   </select>
                 </div>
               </div>
               <div className="field-desc" style={{ marginTop: 0 }}>
-                可选择任意稳定版 Fabric Loader，默认使用最新稳定版；安装时会自动下载对应依赖。
+                可选择全部 Fabric Loader 版本（含测试版），默认最新稳定版；开启 Fabric API
+                后会把所选 API 版本一并下载到该版本的 mods 目录。
               </div>
               <button
                 className="btn primary"
                 disabled={!fabricMc || !!installing || fabricLoaderLoading}
-                onClick={installFabric}
+                onClick={() => setRename({ kind: 'fabric', mc: fabricMc, name: fabricMc })}
               >
                 {installing === 'fabric' ? (
                   <>
@@ -582,7 +694,7 @@ function InstallModal({ onClose }: { onClose: () => void }) {
               <button
                 className="btn primary"
                 disabled={!loaderMc || !loaderVer || !!installing || loaderLoading}
-                onClick={installForgeLike}
+                onClick={() => setRename({ kind: tab, mc: loaderMc, name: loaderMc })}
               >
                 {installing === tab ? (
                   <>
@@ -599,6 +711,84 @@ function InstallModal({ onClose }: { onClose: () => void }) {
             </div>
           )}
         </div>
+
+        {rename && (
+          <div
+            className="mask"
+            style={{ zIndex: 320 }}
+            onClick={(e) => {
+              e.stopPropagation()
+              if (!installing) setRename(null)
+            }}
+          >
+            <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 460 }}>
+              <div className="modal-head">
+                <Icon name="file" size={16} />
+                <div className="modal-title">设置版本名称</div>
+                <div style={{ flex: 1 }} />
+                <button className="btn sm icon ghost" onClick={() => setRename(null)}>
+                  <Icon name="x" size={15} />
+                </button>
+              </div>
+              <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="field-desc" style={{ marginTop: 0 }}>
+                  {rename.kind === 'vanilla'
+                    ? `正在下载原版 ${rename.mc}，可以给它起一个便于区分的名称。`
+                    : `正在安装 ${
+                        rename.kind === 'fabric'
+                          ? 'Fabric'
+                          : rename.kind === 'forge'
+                            ? 'Forge'
+                            : 'NeoForge'
+                      }（Minecraft ${rename.mc}），可以给合并后的版本起一个便于区分的名称。`}
+                </div>
+                <input
+                  className="input"
+                  autoFocus
+                  value={rename.name}
+                  disabled={!!installing}
+                  onChange={(e) => setRename({ ...rename, name: e.target.value })}
+                />
+                <div className="field-desc" style={{ marginTop: 0 }}>
+                  安装到 versions\{rename.name.trim() || '…'}\ ，不能以点或空格结尾
+                  {rename.kind === 'vanilla' ? '，且不能与已有版本重名。' : '，与已有版本重名时会合并加载器。'}
+                </div>
+                {nameIssue(rename.name, rename.kind, rename.mc) && (
+                  <div className="field-desc" style={{ marginTop: 0, color: 'var(--red)' }}>
+                    {nameIssue(rename.name, rename.kind, rename.mc)}
+                  </div>
+                )}
+                <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                  <button className="btn" disabled={!!installing} onClick={() => setRename(null)}>
+                    取消
+                  </button>
+                  <button
+                    className="btn primary"
+                    disabled={!!installing || !!nameIssue(rename.name, rename.kind, rename.mc)}
+                    onClick={() => {
+                      const name = rename.name.trim()
+                      if (rename.kind === 'vanilla') installVanilla(rename.mc, name)
+                      else if (rename.kind === 'fabric') installFabric(name)
+                      else installForgeLike(name)
+                    }}
+                  >
+                    {installing ? (
+                      <>
+                        <Icon name="refresh" size={14} className="spin" />
+                        安装中…
+                      </>
+                    ) : (
+                      <>
+                        <Icon name="download" size={14} />
+                        开始安装
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   )

@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { versionsDir, resolveGameDir } from './paths'
+import { librariesDir, versionsDir, resolveGameDir } from './paths'
+import { checkRules } from './rules'
 import type { LocalVersion, LoaderType, VersionType } from '../../src/shared/types'
 
 export interface RawVersionJson {
@@ -25,6 +26,37 @@ export interface RawVersionJson {
 
 export function versionJsonPath(gameDir: string, id: string): string {
   return path.join(versionsDir(gameDir), id, `${id}.json`)
+}
+
+/** 加载器侧车文件路径：记录加载器信息，核心 JSON 被重装覆盖时仍能恢复 */
+export function loaderSidecarPath(gameDir: string, id: string): string {
+  return path.join(versionsDir(gameDir), id, '.loader.json')
+}
+
+interface LoaderSidecar {
+  loader: string
+  version?: string
+  json: RawVersionJson
+}
+
+function readLoaderSidecar(gameDir: string, id: string): LoaderSidecar | null {
+  const p = loaderSidecarPath(gameDir, id)
+  if (!fs.existsSync(p)) return null
+  try {
+    const data = JSON.parse(fs.readFileSync(p, 'utf-8'))
+    return data && data.json ? (data as LoaderSidecar) : null
+  } catch {
+    return null
+  }
+}
+
+/** 保存加载器信息（加载器与核心合并后写入，便于自动恢复与识别） */
+export function writeLoaderSidecar(
+  gameDir: string,
+  id: string,
+  info: Omit<LoaderSidecar, 'json'> & { json: RawVersionJson },
+): void {
+  fs.writeFileSync(loaderSidecarPath(gameDir, id), JSON.stringify(info, null, 2), 'utf-8')
 }
 
 export function readVersionJson(gameDir: string, id: string): RawVersionJson | null {
@@ -71,6 +103,13 @@ function detectLoader(json: RawVersionJson, id: string): LoaderType {
 /** 递归合并 inheritsFrom 版本，子版本优先 */
 export function resolveVersionJson(gameDir: string, id: string, depth = 0): { json: RawVersionJson; chain: string[] } | null {
   if (depth > 8) return null
+
+  // 合并后的加载器信息优先：即使核心 JSON 被重新安装覆盖，加载器也不会丢失
+  const sidecar = depth === 0 ? readLoaderSidecar(gameDir, id) : null
+  if (sidecar?.json) {
+    return { json: { ...sidecar.json, id }, chain: [id] }
+  }
+
   const json = readVersionJson(gameDir, id)
   if (!json) return null
 
@@ -186,4 +225,59 @@ export function mavenToPath(name: string): string {
 
 export function normalizeLibraryPath(p: string): string {
   return p.replace(/\//g, path.sep)
+}
+
+export interface VersionSelfCheck {
+  ok: boolean
+  mainClass?: string
+  libraries: number
+  missingLibraries: string[]
+  hasClientJar: boolean
+  message: string
+}
+
+/**
+ * 后台静默自检：不启动游戏，只解析合并后的版本信息，
+ * 校验主类、依赖库与客户端 jar 是否完整。
+ */
+export function selfCheckVersion(gameDir: string, id: string): VersionSelfCheck {
+  const resolved = resolveVersionJson(gameDir, id)
+  if (!resolved) {
+    return {
+      ok: false,
+      libraries: 0,
+      missingLibraries: [],
+      hasClientJar: false,
+      message: `版本 ${id} 无法解析，请重新安装`,
+    }
+  }
+  const json = resolved.json
+  const libRoot = librariesDir(gameDir)
+  const missing: string[] = []
+  let total = 0
+  for (const lib of json.libraries || []) {
+    if (!checkRules(lib.rules)) continue
+    if (lib.natives) continue
+    const rel: string = lib.downloads?.artifact?.path || (lib.name ? mavenToPath(lib.name) : '')
+    if (!rel) continue
+    total++
+    if (!fs.existsSync(path.join(libRoot, normalizeLibraryPath(rel)))) missing.push(rel)
+  }
+  const hasClientJar = !!findClientJar(gameDir, id)
+  const mainClass: string | undefined = json.mainClass
+  const ok = !!mainClass && hasClientJar && missing.length === 0
+  const parts = [
+    `主类 ${mainClass || '缺失'}`,
+    `依赖库 ${total - missing.length}/${total}`,
+    hasClientJar ? '客户端 jar 正常' : '缺少客户端 jar',
+  ]
+  if (missing.length) parts.push(`缺失：${missing.slice(0, 3).join('、')}`)
+  return {
+    ok,
+    mainClass,
+    libraries: total,
+    missingLibraries: missing,
+    hasClientJar,
+    message: `版本 ${id} 自检${ok ? '通过' : '发现异常'}：${parts.join('，')}`,
+  }
 }

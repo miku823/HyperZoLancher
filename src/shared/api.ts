@@ -38,6 +38,8 @@ export interface ResourceInstallArgs {
   source?: ResourceSource
   gameVersion?: string
   loader?: string
+  /** 模组安装目标版本（该版本的 mods 目录） */
+  targetVersionId?: string
 }
 
 export interface AccountState {
@@ -89,14 +91,15 @@ export interface LauncherApi {
     list(gameDir?: string): Promise<LocalVersion[]>
     remove(gameDir: string | undefined, id: string): Promise<boolean>
     manifest(source: Source): Promise<RemoteVersion[]>
-    install(id: string, gameDir: string | undefined, source: Source): Promise<OpResult>
+    install(id: string, gameDir: string | undefined, source: Source, name?: string): Promise<OpResult>
     installFabric(
       mcVersion: string,
       loaderVersion: string | undefined,
       gameDir: string | undefined,
       source: Source,
+      name?: string,
     ): Promise<OpResult>
-    fabricLoaders(mcVersion: string): Promise<string[]>
+    fabricLoaders(mcVersion: string): Promise<Array<{ version: string; stable: boolean }>>
     forgeVersions(mcVersion: string): Promise<string[]>
     neoforgeVersions(mcVersion: string): Promise<string[]>
     installForge(
@@ -104,12 +107,14 @@ export interface LauncherApi {
       version: string | undefined,
       gameDir: string | undefined,
       source: Source,
+      name?: string,
     ): Promise<OpResult>
     installNeoForge(
       mcVersion: string,
       version: string | undefined,
       gameDir: string | undefined,
       source: Source,
+      name?: string,
     ): Promise<OpResult>
   }
   java: {

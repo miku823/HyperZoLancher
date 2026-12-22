@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from '../components/icons'
 import { useStore } from '../store/useStore'
-import { formatDate } from '../utils/format'
+import { LOADER_LABEL, formatDate } from '../utils/format'
 import type {
   DownloadProgress,
+  LocalVersion,
   ResourceHit,
   ResourceSource,
   ResourceType,
@@ -42,6 +43,12 @@ function formatCount(n: number): string {
 function inferMcVersion(versionId: string): string {
   const m = versionId.match(/1\.\d+(?:\.\d+)?/)
   return m ? m[0] : ''
+}
+
+/** 大版本号，例如 1.20.1 -> 1.20 */
+function majorOf(mcVersion: string): string {
+  const m = mcVersion.match(/^(\d+\.\d+)/)
+  return m ? m[1] : ''
 }
 
 function ProgressBar({ p }: { p: DownloadProgress }) {
@@ -83,6 +90,9 @@ export function Resources() {
   const [query, setQuery] = useState('')
   const [applied, setApplied] = useState('')
   const [gameVersion, setGameVersion] = useState('')
+  const [majorVersion, setMajorVersion] = useState('')
+  // 用户手动选择过大版本 / 小版本后，不再被自动推断覆盖，避免小版本列表自动消失
+  const manualVersion = useRef(false)
   const [loader, setLoader] = useState('')
   const [hits, setHits] = useState<ResourceHit[]>([])
   const [total, setTotal] = useState(0)
@@ -92,7 +102,31 @@ export function Resources() {
   const [target, setTarget] = useState<ResourceHit | null>(null)
   const [importing, setImporting] = useState(false)
 
+  // 模组安装前的目标版本确认
+  const [pendingMod, setPendingMod] = useState<{
+    hit: ResourceHit
+    version: ResourceVersion
+    candidates: LocalVersion[]
+    targetVersionId: string
+  } | null>(null)
+
   const [mcVersions, setMcVersions] = useState<string[]>([])
+
+  /** 大版本列表，例如 1.21、1.20、1.12 */
+  const majorVersions = useMemo(() => {
+    const set = new Set<string>()
+    for (const v of mcVersions) {
+      const m = majorOf(v)
+      if (m) set.add(m)
+    }
+    return [...set]
+  }, [mcVersions])
+
+  /** 当前大版本下的小版本列表 */
+  const minorVersions = useMemo(() => {
+    if (!majorVersion) return mcVersions
+    return mcVersions.filter((v) => v === majorVersion || v.startsWith(`${majorVersion}.`))
+  }, [mcVersions, majorVersion])
 
   // 可选游戏版本列表（正式版），默认取当前版本的对应原版版本
   useEffect(() => {
@@ -112,9 +146,15 @@ export function Resources() {
   }, [config.downloadSource])
 
   useEffect(() => {
+    if (manualVersion.current) return
+    // 已经有选择时不自动覆盖，避免小版本列表被重置后消失
+    if (majorVersion || gameVersion) return
     const inferred = inferMcVersion(config.selectedVersion)
-    if (inferred && mcVersions.includes(inferred)) setGameVersion(inferred)
-  }, [config.selectedVersion, mcVersions])
+    if (inferred && mcVersions.includes(inferred)) {
+      setGameVersion(inferred)
+      setMajorVersion(majorOf(inferred))
+    }
+  }, [config.selectedVersion, mcVersions, majorVersion, gameVersion])
 
   // 默认按当前版本的加载器过滤模组
   useEffect(() => {
@@ -199,7 +239,39 @@ export function Resources() {
     }
   }
 
+  /** 在已安装版本中挑选与模组适配的版本（优先完全匹配，其次同版本号，最后交给用户选择） */
+  function pickModTargets(version: ResourceVersion): LocalVersion[] {
+    const mcSet = new Set(version.gameVersions)
+    const loaders = version.loaders.filter((l) =>
+      ['fabric', 'forge', 'neoforge', 'quilt'].includes(l),
+    )
+    const sameMc = versions.filter((v) => mcSet.has(inferMcVersion(v.id)))
+    const exact = sameMc.filter((v) => loaders.length === 0 || loaders.includes(v.loader))
+    if (exact.length) return exact
+    if (sameMc.length) return sameMc
+    return versions
+  }
+
   async function installFromModal(hit: ResourceHit, version: ResourceVersion) {
+    // 模组：先识别合适的已安装版本，并让用户确认安装到的 mods 文件夹
+    if (hit.projectType === 'mod') {
+      if (versions.length === 0) {
+        toast('还没有安装任何版本，请先下载游戏版本', 'error')
+        return
+      }
+      const candidates = pickModTargets(version)
+      setPendingMod({
+        hit,
+        version,
+        candidates,
+        targetVersionId: candidates[0]?.id || '',
+      })
+      return
+    }
+    await installResource(hit, version)
+  }
+
+  async function installResource(hit: ResourceHit, version: ResourceVersion, targetVersionId?: string) {
     setProgress({ stage: 'resource', message: '准备下载…', current: 0, total: 0 })
     try {
       const res = await window.api.resources.install({
@@ -209,6 +281,7 @@ export function Resources() {
         source,
         gameVersion: gameVersion || undefined,
         loader: hit.projectType === 'mod' ? loader || undefined : undefined,
+        targetVersionId,
       })
       if (res.ok) {
         toast(res.message, 'success')
@@ -312,9 +385,38 @@ export function Resources() {
             }}
           />
         </div>
-        <select className="input" style={{ width: 150 }} value={gameVersion} onChange={(e) => setGameVersion(e.target.value)}>
-          <option value="">全部游戏版本</option>
-          {mcVersions.map((v) => (
+        <select
+          className="input"
+          style={{ width: 130 }}
+          value={majorVersion}
+          onChange={(e) => {
+            const major = e.target.value
+            manualVersion.current = true
+            setMajorVersion(major)
+            const list = major
+              ? mcVersions.filter((v) => v === major || v.startsWith(`${major}.`))
+              : mcVersions
+            if (!list.includes(gameVersion)) setGameVersion(list[0] || '')
+          }}
+        >
+          <option value="">全部大版本</option>
+          {majorVersions.map((v) => (
+            <option key={v} value={v}>
+              {v}
+            </option>
+          ))}
+        </select>
+        <select
+          className="input"
+          style={{ width: 140 }}
+          value={gameVersion}
+          onChange={(e) => {
+            manualVersion.current = true
+            setGameVersion(e.target.value)
+          }}
+        >
+          <option value="">{majorVersion ? `${majorVersion} 全部小版本` : '全部小版本'}</option>
+          {minorVersions.map((v) => (
             <option key={v} value={v}>
               {v}
             </option>
@@ -339,10 +441,8 @@ export function Resources() {
 
       {type === 'mod' && (
         <div className="field-desc" style={{ marginBottom: 10 }}>
-          安装目标：
-          {config.selectedVersion
-            ? `当前版本 ${config.selectedVersion} 的 mods 目录（自动识别）`
-            : '未选择版本，将放入全局 mods 目录'}
+          下载模组时会自动在已安装版本中匹配适配的版本，并在安装前确认要放入的
+          mods 文件夹。
         </div>
       )}
 
@@ -445,6 +545,88 @@ export function Resources() {
           onInstall={(v) => installFromModal(target, v)}
         />
       )}
+
+      {pendingMod && (
+        <ModTargetModal
+          hit={pendingMod.hit}
+          candidates={pendingMod.candidates}
+          targetVersionId={pendingMod.targetVersionId}
+          gameDir={config.gameDir}
+          onSelect={(id) => setPendingMod({ ...pendingMod, targetVersionId: id })}
+          onCancel={() => setPendingMod(null)}
+          onConfirm={async () => {
+            const pending = pendingMod
+            setPendingMod(null)
+            await installResource(pending.hit, pending.version, pending.targetVersionId || undefined)
+          }}
+        />
+      )}
+    </div>
+  )
+}
+
+/** 安装模组前的目标确认：显示将写入哪个版本的 mods 文件夹 */
+function ModTargetModal({
+  hit,
+  candidates,
+  targetVersionId,
+  gameDir,
+  onSelect,
+  onCancel,
+  onConfirm,
+}: {
+  hit: ResourceHit
+  candidates: LocalVersion[]
+  targetVersionId: string
+  gameDir: string
+  onSelect: (id: string) => void
+  onCancel: () => void
+  onConfirm: () => void | Promise<void>
+}) {
+  const version = candidates.find((v) => v.id === targetVersionId) || candidates[0]
+  return (
+    <div className="mask" onClick={onCancel}>
+      <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520 }}>
+        <div className="modal-head">
+          <Icon name="folder" size={17} />
+          <div className="modal-title">确认模组安装位置</div>
+          <div style={{ flex: 1 }} />
+          <button className="btn sm icon ghost" onClick={onCancel}>
+            <Icon name="x" size={15} />
+          </button>
+        </div>
+        <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ fontSize: 12.5 }}>
+            将把《{hit.title}》安装到以下版本的 mods 文件夹：
+          </div>
+          <select
+            className="input"
+            value={version?.id || ''}
+            onChange={(e) => onSelect(e.target.value)}
+          >
+            {candidates.map((v) => (
+              <option key={v.id} value={v.id}>
+                {v.id} · {LOADER_LABEL[v.loader] || '未知加载器'}
+              </option>
+            ))}
+          </select>
+          <div className="mono muted" style={{ fontSize: 11 }}>
+            {gameDir ? `${gameDir}\\versions\\${version?.id || ''}\\mods` : `versions\\${version?.id || ''}\\mods`}
+          </div>
+          <div className="field-desc" style={{ marginTop: 0 }}>
+            启动该版本时会自动加载这里的模组。
+          </div>
+          <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+            <button className="btn" onClick={onCancel}>
+              取消
+            </button>
+            <button className="btn primary" disabled={!version} onClick={onConfirm}>
+              <Icon name="download" size={14} />
+              安装到此文件夹
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   )
 }
