@@ -243,7 +243,8 @@ HyperZoLauncher-Data/
 
 ### CurseForge
 
-CurseForge 的搜索与下载接口需要 API Key。获取方式：
+CurseForge 可正常搜索下载。
+如果需要更稳定的CurseForge连接，需要 API Key。获取方式：
 
 1. 访问 [CurseForge 开发者控制台](https://console.curseforge.com/) 申请 API Key
 2. 在设置页填入 Key 并保存，程序会校验有效性
