@@ -100,69 +100,9 @@
 
 ---
 
-## 目录结构
-
-```
-plain-launcher/
-├─ electron/                 # 主进程
-│  ├─ main.ts                # 应用入口、窗口与 IPC 注册
-│  ├─ preload.ts             # 预加载脚本，暴露 window.api
-│  ├─ env.ts                 # 便携版数据目录设置
-│  └─ core/
-│     ├─ accounts.ts         # 账号管理
-│     ├─ auth/               # 微软 / Authlib 登录
-│     │  ├─ microsoft.ts
-│     │  ├─ msWebLogin.ts
-│     │  └─ authlib.ts
-│     ├─ config.ts           # 配置读写
-│     ├─ versions.ts         # 版本列表、安装、删除
-│     ├─ download.ts         # 带进度、暂停与取消的下载器
-│     ├─ downloadTasks.ts    # 下载任务状态、重试与批量控制
-│     ├─ dependencies.ts     # Mod 必需前置递归解析
-│     ├─ instanceBackups.ts  # 完整实例备份与安全恢复
-│     ├─ health.ts           # 启动前体检与文件修复
-│     ├─ loaders.ts          # Fabric / Forge / NeoForge 安装
-│     ├─ launch.ts           # 启动参数与进程管理
-│     ├─ java.ts             # Java 检测与版本匹配
-│     ├─ rules.ts            # 版本规则与依赖库解析
-│     ├─ mods.ts             # 模组文件解析
-│     ├─ modrinth.ts         # Modrinth API
-│     ├─ curseforge.ts       # CurseForge API
-│     ├─ modpack.ts          # 整合包导入
-│     ├─ skin.ts             # 皮肤与头像
-│     ├─ skinServer.ts       # 离线皮肤本地 Yggdrasil 服务
-│     ├─ memory.ts           # 内存优化
-│     ├─ gameWindow.ts       # 游戏窗口状态
-│     ├─ http.ts             # 网络请求
-│     ├─ log.ts              # 日志
-│     └─ paths.ts            # 路径工具
-├─ src/                      # 渲染进程
-│  ├─ pages/                 # 首页 / 版本 / 资源 / 存档 / 设置等
-│  ├─ components/            # 标题栏、侧边栏、账号弹窗、头像等
-│  ├─ store/useStore.ts      # Zustand 状态
-│  ├─ shared/                # 类型定义、IPC 封装、默认配置
-│  ├─ utils/format.ts        # 格式化工具
-│  └─ styles/                # 全局样式
-├─ build/                    # 应用图标
-├─ index.html
-├─ package.json
-├─ tsconfig.json
-└─ vite.config.ts
-```
-
-
 ## 数据目录
 
 便携版检测到 `PORTABLE_EXECUTABLE_DIR` 后，会把用户数据目录指向 exe 同级的 `HyperZoLauncher-Data`：
-
-```
-HyperZoLauncher 1.1.0.exe
-HyperZoLauncher-Data/
-├─ config.json          # 启动器配置
-├─ accounts.json        # 账号信息
-├─ logs/                # 运行日志
-└─ ...
-```
 
 游戏文件默认存放于启动器所在目录下的 `.minecraft`：启动时自动检测，已存在则直接沿用，不存在则自动创建；若该目录不可写（例如放在受保护的系统目录），会自动退回系统用户目录下的 `.minecraft`。可在设置中自定义游戏目录。
 
