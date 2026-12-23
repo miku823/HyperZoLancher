@@ -177,8 +177,6 @@ HyperZoLauncher-Data/
 - GitHub 直连失败或超时后自动切换 `gh-proxy.com` 镜像，更新检查与更新包下载均支持回退，不关闭 HTTPS 证书校验
 - 便携版无法在运行时覆盖自身 exe，安装时由 PowerShell 脚本等待启动器退出后替换文件并重新启动
 - 更新包与更新脚本默认存放于启动器所在目录下的 `update` 文件夹（该目录不可写时退回系统临时目录），替换成功后自动删除更新包
-- 发布时请把便携版产物（`HyperZoLauncher x.y.z.exe`）上传为 Release 附件，标签使用版本号（如 `1.1.0`、`v1.1.0` 或 `HyperZoLancher-v1.1.0`）
-
 ---
 
 ## 已知限制
