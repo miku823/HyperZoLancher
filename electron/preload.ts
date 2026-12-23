@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { LauncherApi } from '../src/shared/api'
 import type { DownloadProgress, LauncherConfig, LauncherUpdate, LogLine } from '../src/shared/types'
 
@@ -12,6 +12,8 @@ const api: LauncherApi = {
     openExternal: (url: string) => ipcRenderer.invoke('system:openExternal', url),
     optimizeMemory: () => ipcRenderer.invoke('system:optimizeMemory'),
     testSource: () => ipcRenderer.invoke('system:testSource'),
+    // Electron 32 起 File.path 已移除，拖入文件的真实路径需要由主进程侧工具解析
+    filePath: (file: File) => webUtils.getPathForFile(file),
   },
   appearance: {
     pickBackground: () => ipcRenderer.invoke('appearance:pickBackground'),
@@ -93,6 +95,8 @@ const api: LauncherApi = {
   modpack: {
     import: (gameDir, fallbackVersionId) =>
       ipcRenderer.invoke('modpack:import', gameDir, fallbackVersionId),
+    importFile: (filePath: string, gameDir?: string, fallbackVersionId?: string) =>
+      ipcRenderer.invoke('modpack:importFile', filePath, gameDir, fallbackVersionId),
   },
   skin: {
     get: (accountId: string, force?: boolean) => ipcRenderer.invoke('skin:get', accountId, force),
@@ -134,6 +138,8 @@ const api: LauncherApi = {
     list: (gameDir, versionId) => ipcRenderer.invoke('mods:list', gameDir, versionId),
     toggle: (filePath, enable) => ipcRenderer.invoke('mods:toggle', filePath, enable),
     remove: (filePath) => ipcRenderer.invoke('mods:remove', filePath),
+    conflicts: (targetVersionId, fileName) =>
+      ipcRenderer.invoke('mods:conflicts', targetVersionId, fileName),
     openDir: () => ipcRenderer.invoke('mods:openDir'),
     checkUpdates: (gameDir, versionId) => ipcRenderer.invoke('mods:checkUpdates', gameDir, versionId),
     update: (filePath, update) => ipcRenderer.invoke('mods:update', filePath, update),

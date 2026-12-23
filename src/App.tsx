@@ -3,6 +3,7 @@ import { TitleBar } from './components/TitleBar'
 import { Sidebar } from './components/Sidebar'
 import { Toasts } from './components/Toasts'
 import { DownloadCenter } from './components/DownloadCenter'
+import { Icon } from './components/icons'
 import { Home } from './pages/Home'
 import { Account } from './pages/Account'
 import { Versions } from './pages/Versions'
@@ -19,6 +20,72 @@ export default function App() {
   const config = useStore((s) => s.config)
   const init = useStore((s) => s.init)
   const [bgUrl, setBgUrl] = useState('')
+  const [dragging, setDragging] = useState(false)
+  const [importingPack, setImportingPack] = useState(false)
+
+  // 拖入整合包：松开后自动识别文件并安装
+  useEffect(() => {
+    if (!window.api) return
+    const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types || []).includes('Files')
+    const onDragOver = (e: DragEvent) => {
+      if (!hasFiles(e)) return
+      e.preventDefault()
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+      setDragging(true)
+    }
+    const onDragLeave = (e: DragEvent) => {
+      if (e.relatedTarget) return
+      setDragging(false)
+    }
+    const onDrop = async (e: DragEvent) => {
+      if (!hasFiles(e)) return
+      e.preventDefault()
+      setDragging(false)
+      const file = e.dataTransfer?.files?.[0]
+      if (!file) return
+      const state = useStore.getState()
+      const filePath = window.api.system.filePath(file)
+      if (!filePath) {
+        state.toast('无法读取拖入文件的路径，请重新拖入', 'error')
+        return
+      }
+      if (!/\.(mrpack|zip)$/i.test(filePath)) {
+        state.toast('仅支持拖入 .mrpack 或 .zip 整合包', 'error')
+        return
+      }
+      setImportingPack(true)
+      try {
+        const res = await window.api.modpack.importFile(
+          filePath,
+          state.config.gameDir || undefined,
+          state.config.selectedVersion || undefined,
+        )
+        if (res.ok) {
+          if (res.id) await state.saveConfig({ selectedVersion: res.id })
+          await state.refreshVersions()
+          state.toast(res.message, 'success')
+        } else if (res.message.includes('取消')) {
+          state.toast('已取消导入', 'info')
+        } else {
+          state.toast(res.message, 'error')
+        }
+      } catch (err) {
+        state.toast(`导入失败：${(err as Error).message}`, 'error')
+      } finally {
+        setImportingPack(false)
+      }
+    }
+    window.addEventListener('dragover', onDragOver)
+    window.addEventListener('dragleave', onDragLeave)
+    window.addEventListener('dragend', onDragLeave)
+    window.addEventListener('drop', onDrop)
+    return () => {
+      window.removeEventListener('dragover', onDragOver)
+      window.removeEventListener('dragleave', onDragLeave)
+      window.removeEventListener('dragend', onDragLeave)
+      window.removeEventListener('drop', onDrop)
+    }
+  }, [])
 
   useEffect(() => {
     init()
@@ -124,6 +191,24 @@ export default function App() {
         </main>
       </div>
       <DownloadCenter />
+      {dragging && !importingPack && (
+        <div className="drop-overlay">
+          <div className="drop-box">
+            <Icon name="cube" size={30} />
+            <div className="drop-title">松开以导入整合包</div>
+            <div className="drop-desc">支持 .mrpack 与 .zip，会自动识别并安装</div>
+          </div>
+        </div>
+      )}
+      {importingPack && (
+        <div className="drop-overlay busy">
+          <div className="drop-box">
+            <Icon name="refresh" size={26} className="spin" />
+            <div className="drop-title">正在导入整合包…</div>
+            <div className="drop-desc">可在左下角的下载任务中心查看进度</div>
+          </div>
+        </div>
+      )}
       <Toasts />
     </div>
   )

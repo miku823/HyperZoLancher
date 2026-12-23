@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Icon } from './icons'
 import { useStore } from '../store/useStore'
-import type { HealthCheckId, HealthReport } from '../shared/types'
+import type { HealthReport } from '../shared/types'
 
-/** 主页右侧的启动体检：紧凑展示检查结果，并可直接发起修复 */
+/** 主页右侧的启动体检：左侧列出检查条目，右侧提供重新检测与启动修复 */
 export function HealthPanel() {
   const config = useStore((s) => s.config)
   const toast = useStore((s) => s.toast)
@@ -13,7 +13,7 @@ export function HealthPanel() {
   const healthTick = useStore((s) => s.healthTick)
   const [report, setReport] = useState<HealthReport | null>(null)
   const [loading, setLoading] = useState(false)
-  const [busy, setBusy] = useState('')
+  const [repairing, setRepairing] = useState(false)
 
   const versionId = config.selectedVersion
 
@@ -37,32 +37,18 @@ export function HealthPanel() {
     void runCheck()
   }, [runCheck])
 
-  async function afterRepair(result: { ok: boolean; message: string }) {
-    toast(result.message, result.ok ? 'success' : 'error')
-    await saveConfig({})
-    await Promise.all([refreshJava(), refreshVersions()])
-    await runCheck()
-  }
-
-  async function repair(id: HealthCheckId) {
-    setBusy(id)
-    try {
-      await afterRepair(await window.api.health.repair(id, versionId || undefined))
-    } catch (err) {
-      toast(`修复失败：${(err as Error).message}`, 'error')
-    } finally {
-      setBusy('')
-    }
-  }
-
   async function repairAll() {
-    setBusy('all')
+    setRepairing(true)
     try {
-      await afterRepair(await window.api.health.repairAll(versionId || undefined))
+      const result = await window.api.health.repairAll(versionId || undefined)
+      toast(result.message, result.ok ? 'success' : 'error')
+      await saveConfig({})
+      await Promise.all([refreshJava(), refreshVersions()])
+      await runCheck()
     } catch (err) {
-      toast(`一键修复失败：${(err as Error).message}`, 'error')
+      toast(`启动修复失败：${(err as Error).message}`, 'error')
     } finally {
-      setBusy('')
+      setRepairing(false)
     }
   }
 
@@ -87,58 +73,71 @@ export function HealthPanel() {
         </span>
         <div className="grow" style={{ minWidth: 0 }}>
           <div className="box-title">启动体检</div>
-          <div className="box-desc" title={summary}>{summary}</div>
+          <div className="box-desc" title={summary}>
+            {summary}
+          </div>
         </div>
-        <button
-          className="btn sm icon ghost"
-          title="重新体检"
-          disabled={loading || !!busy || !versionId}
-          onClick={() => void runCheck()}
-        >
-          <Icon name="refresh" size={13} className={loading ? 'spin' : undefined} />
-        </button>
       </div>
 
-      {report && (
+      <div className="health-panel-body">
         <div className="health-rows">
-          {report.checks.map((check) => (
-            <div className="health-row" key={check.id}>
-              <span className={`health-dot ${check.status}`}>
+          {report ? (
+            report.checks.map((check) => (
+              <div className="health-row" key={check.id}>
+                <span className={`health-dot ${check.status}`}>
+                  <Icon
+                    name={check.status === 'ok' ? 'check' : check.status === 'warn' ? 'info' : 'alert'}
+                    size={11}
+                  />
+                </span>
+                <div className="health-row-text">
+                  <div className="health-row-title">{check.title}</div>
+                  <div className="health-row-desc" title={check.detail || check.message}>
+                    {check.message}
+                  </div>
+                </div>
+              </div>
+            ))
+          ) : (
+            <div className="health-row">
+              <span className="health-dot warn">
                 <Icon
-                  name={check.status === 'ok' ? 'check' : check.status === 'warn' ? 'info' : 'alert'}
+                  name={loading ? 'refresh' : 'info'}
                   size={11}
+                  className={loading ? 'spin' : undefined}
                 />
               </span>
               <div className="health-row-text">
-                <div className="health-row-title">{check.title}</div>
-                <div className="health-row-desc" title={check.detail || check.message}>
-                  {check.message}
+                <div className="health-row-title">{loading ? '正在体检' : '尚未体检'}</div>
+                <div className="health-row-desc">
+                  {versionId ? '点击右侧「重新检测」开始检查' : '请先选择游戏版本'}
                 </div>
               </div>
-              {check.status === 'error' && check.repairable && (
-                <button className="btn sm" disabled={!!busy} onClick={() => void repair(check.id)}>
-                  {busy === check.id ? (
-                    <Icon name="refresh" size={12} className="spin" />
-                  ) : (
-                    '修复'
-                  )}
-                </button>
-              )}
             </div>
-          ))}
+          )}
         </div>
-      )}
 
-      {repairable.length > 0 && (
-        <button className="btn primary health-fix-all" disabled={!!busy} onClick={() => void repairAll()}>
-          <Icon
-            name={busy === 'all' ? 'refresh' : 'check'}
-            size={13}
-            className={busy === 'all' ? 'spin' : undefined}
-          />
-          一键修复 {repairable.length} 项
-        </button>
-      )}
+        <div className="health-actions">
+          <button
+            className="btn sm"
+            title="重新检查 Java、游戏文件与 Mod 环境"
+            disabled={loading || repairing || !versionId}
+            onClick={() => void runCheck()}
+          >
+            <Icon name="refresh" size={12} className={loading ? 'spin' : undefined} />
+            重新检测
+          </button>
+          <button
+            className="btn primary sm"
+            title={repairable.length > 0 ? `修复 ${repairable.length} 个可处理的问题` : '当前没有可自动修复的问题'}
+            disabled={repairable.length === 0 || repairing || !versionId}
+            onClick={() => void repairAll()}
+          >
+            <Icon name={repairing ? 'refresh' : 'check'} size={12} className={repairing ? 'spin' : undefined} />
+            启动修复
+          </button>
+        </div>
+      </div>
     </div>
   )
 }

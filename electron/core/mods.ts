@@ -14,6 +14,36 @@ interface ModMeta {
   loader?: string
 }
 
+/**
+ * 去掉扩展名、括号说明与版本号，得到用于判断「同名模组」的键。
+ * 例如 fabric-api-0.92.0+1.20.1.jar 与 fabric-api-0.91.0+1.20.1.jar 都得到 fabricapi。
+ */
+export function modFileKey(name: string): string {
+  const base = name.toLowerCase().replace(/\.jar(\.disabled)?$/, '')
+  const key = base
+    .replace(/[[(][^\])]*[\])]/g, ' ')
+    .split(/[-_\s]+/)
+    .filter((token) => token && !/\d/.test(token))
+    .join('')
+  return key || base.replace(/[^a-z0-9]+/g, '')
+}
+
+/** 在 mods 目录中查找与待安装文件同名（通常版本不同）的模组文件 */
+export function findSameModFiles(modsDirPath: string, incomingFile: string): string[] {
+  const key = modFileKey(incomingFile)
+  if (!key) return []
+  try {
+    return fs
+      .readdirSync(modsDirPath, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && /\.jar(\.disabled)?$/i.test(entry.name))
+      .filter((entry) => entry.name.toLowerCase() !== incomingFile.toLowerCase())
+      .filter((entry) => modFileKey(entry.name) === key)
+      .map((entry) => entry.name)
+  } catch {
+    return []
+  }
+}
+
 function readMeta(jarPath: string): ModMeta {
   try {
     const zip = new AdmZip(jarPath)

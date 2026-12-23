@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { fetchResourceProject, fetchResourceVersion, fetchResourceVersions } from './modrinth'
 import { cfProject, cfVersion, cfVersions } from './curseforge'
+import { modFileKey } from './mods'
 import type {
   ModDependency,
   ResourceDependencyRef,
@@ -25,7 +26,8 @@ function existingFileNames(modsDir: string): Set<string> {
     return new Set(
       fs
         .readdirSync(modsDir, { withFileTypes: true })
-        .filter((entry) => entry.isFile())
+        // 禁用的副本不会被游戏加载，不能算作前置已满足
+        .filter((entry) => entry.isFile() && /\.jar$/i.test(entry.name))
         .map((entry) => entry.name.toLowerCase()),
     )
   } catch {
@@ -33,12 +35,18 @@ function existingFileNames(modsDir: string): Set<string> {
   }
 }
 
+/** 精确同名，或 mods 里已有同名模组的其他版本，都视为前置已满足 */
 function isInstalled(version: ResourceVersion, files: Set<string>): boolean {
   const file = version.files.find((f) => f.primary) || version.files[0]
   if (!file) return false
   const name = file.filename.toLowerCase()
-  // 禁用文件不会被游戏加载，仍需安装启用副本，不能视为依赖已满足
-  return files.has(name)
+  if (files.has(name)) return true
+  const key = modFileKey(file.filename)
+  if (!key) return false
+  for (const existing of files) {
+    if (modFileKey(existing) === key) return true
+  }
+  return false
 }
 
 /** 递归解析 Mod 的必需前置，并选择适配目标游戏版本与加载器的文件 */
@@ -130,7 +138,8 @@ export async function resolveModDependencies(args: {
       if (!version) throw new Error('没有找到适配当前游戏版本和加载器的版本')
       item.version = version
       item.installed = isInstalled(version, existingFiles)
-      result.push(item)
+      // mods 文件夹里已有的前置不再列出，但它自己的前置仍需继续检查
+      if (!item.installed) result.push(item)
       if (depth < MAX_DEPTH) await walk(version, depth + 1)
     } catch (err) {
       item.version = null

@@ -31,6 +31,7 @@ export function DownloadCenter() {
   const toast = useStore((state) => state.toast)
   const [tasks, setTasks] = useState<DownloadTask[]>([])
   const [busy, setBusy] = useState('')
+  const [minimized, setMinimized] = useState(false)
   const [now, setNow] = useState(Date.now())
 
   useEffect(() => {
@@ -75,22 +76,35 @@ export function DownloadCenter() {
 
   if (!visible) return null
 
+  const overallPercent =
+    active.length > 0
+      ? Math.round(
+          active.reduce((sum, task) => sum + downloadPercent(task.progress), 0) / active.length,
+        )
+      : 0
+
   return (
-    <div className="download-center">
+    <div className={`download-center${minimized ? ' minimized' : ''}`}>
       <div className="download-center-head">
         <Icon name="download" size={14} />
         <span className="grow">下载任务</span>
-        {active.some((task) => task.status === 'running') && (
+        {minimized && (
+          <span className="dc-summary">
+            {active.length > 0 ? `${active.length} 项 · ${overallPercent}%` : ''}
+            {failed.length > 0 ? `${active.length > 0 ? ' · ' : ''}${failed.length} 项失败` : ''}
+          </span>
+        )}
+        {!minimized && active.some((task) => task.status === 'running') && (
           <button className="btn sm" title="暂停全部下载" onClick={() => void window.api.download.pauseAll()}>
             全部暂停
           </button>
         )}
-        {paused.length > 0 && (
+        {!minimized && paused.length > 0 && (
           <button className="btn sm" title="继续全部下载" onClick={() => void window.api.download.resumeAll()}>
             全部继续
           </button>
         )}
-        {active.length > 0 && (
+        {!minimized && active.length > 0 && (
           <button
             className="btn sm danger"
             title="取消全部下载"
@@ -103,7 +117,7 @@ export function DownloadCenter() {
             全部取消
           </button>
         )}
-        {failed.length > 0 && (
+        {!minimized && failed.length > 0 && (
           <button
             className="btn sm"
             title="清除失败记录"
@@ -112,9 +126,21 @@ export function DownloadCenter() {
             清除
           </button>
         )}
+        <button
+          className="dc-min"
+          title={minimized ? '展开下载任务' : '最小化下载任务'}
+          onClick={() => setMinimized((value) => !value)}
+        >
+          <Icon
+            name="chevronDown"
+            size={14}
+            style={{ transform: minimized ? 'rotate(180deg)' : undefined }}
+          />
+        </button>
       </div>
 
-      <div className="download-center-list">
+      {!minimized && (
+        <div className="download-center-list">
         {tasks.map((task) => {
           const progress = task.progress
           const pct = task.status === 'completed' ? 100 : downloadPercent(progress)
@@ -179,7 +205,8 @@ export function DownloadCenter() {
             </div>
           )
         })}
-      </div>
+        </div>
+      )}
     </div>
   )
 }

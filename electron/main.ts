@@ -52,7 +52,7 @@ import {
 import { checkHealth, repairHealth } from './core/health'
 import { applyPortableUpdate, checkLauncherUpdate, downloadUpdate } from './core/update'
 import type { Account, ResourceSource, ResourceType } from '../src/shared/types'
-import { scanMods, toggleMod, deleteMod, checkModUpdates, updateMod } from './core/mods'
+import { scanMods, toggleMod, deleteMod, checkModUpdates, updateMod, findSameModFiles } from './core/mods'
 import { downloadJavaRuntime } from './core/javaDownload'
 import { listSaves, backupSave, listBackups, restoreBackup, deleteBackup, backupRoot } from './core/saves'
 import { diagnose, exportBundle } from './core/crash'
@@ -770,8 +770,7 @@ function registerIpc() {
     })
   })
 
-  ipcMain.handle('resources:install', async (_e, args: ResourceInstallArgs) => {
-    const kind = args.type === 'modpack' ? 'modpack' : 'resource'
+  ipcMain.handle('resources:install', async (_e, args: ResourceInstallArgs) => {    const kind = args.type === 'modpack' ? 'modpack' : 'resource'
     return runDownloadTask(kind, `下载 ${args.title || args.projectId}`, async (signal) => {
       const downloaded: string[] = []
       let existingFiles = new Set<string>()
@@ -838,6 +837,14 @@ function registerIpc() {
           // 用户明确安装启用版本后，移除同名禁用副本，避免实例中出现重复条目
           fs.rmSync(`${file}.disabled`, { force: true })
         }
+        // 用户选择用新版本替换时，删除同名模组的其他版本，避免重复加载
+        if (args.type === 'mod' && args.replace) {
+          for (const file of downloaded) {
+            for (const name of findSameModFiles(destDir, path.basename(file))) {
+              fs.rmSync(path.join(destDir, name), { force: true })
+            }
+          }
+        }
         const message = ordered.length > 1
           ? `已安装主 Mod 与 ${ordered.length - 1} 个必需前置到 ${destDir}`
           : `已下载到 ${destDir}：${path.basename(rootFile)}`
@@ -856,18 +863,16 @@ function registerIpc() {
     })
   })
 
-  ipcMain.handle('modpack:import', async (_e, gameDir: string | undefined, fallbackVersionId?: string) => {
-    const picked = await dialog.showOpenDialog(mainWindow!, {
-      title: '选择 Minecraft 整合包',
-      filters: [{ name: 'Minecraft 整合包', extensions: ['mrpack', 'zip'] }],
-      properties: ['openFile'],
-    })
-    if (picked.canceled || !picked.filePaths[0]) return { ok: false, message: '已取消导入' }
-    return runDownloadTask('modpack', `导入整合包 ${path.basename(picked.filePaths[0])}`, async (signal) => {
+  async function runModpackImport(
+    filePath: string,
+    gameDir: string | undefined,
+    fallbackVersionId?: string,
+  ) {
+    return runDownloadTask('modpack', `导入整合包 ${path.basename(filePath)}`, async (signal) => {
     try {
       const cfg = loadConfig()
       const result = await importModpack({
-        filePath: picked.filePaths[0],
+        filePath,
         gameDir: gameDirOf(gameDir),
         fallbackVersionId: fallbackVersionId ?? cfg.selectedVersion,
         javaPath: cfg.javaPath || undefined,
@@ -884,7 +889,32 @@ function registerIpc() {
       return { ok: false, message: `导入失败：${(err as Error).message}` }
     }
     })
+  }
+
+  ipcMain.handle('modpack:import', async (_e, gameDir: string | undefined, fallbackVersionId?: string) => {
+    const picked = await dialog.showOpenDialog(mainWindow!, {
+      title: '选择 Minecraft 整合包',
+      filters: [{ name: 'Minecraft 整合包', extensions: ['mrpack', 'zip'] }],
+      properties: ['openFile'],
+    })
+    if (picked.canceled || !picked.filePaths[0]) return { ok: false, message: '已取消导入' }
+    return runModpackImport(picked.filePaths[0], gameDir, fallbackVersionId)
   })
+
+  /** 拖入启动器窗口的整合包：直接识别文件并安装 */
+  ipcMain.handle(
+    'modpack:importFile',
+    async (_e, filePath: string, gameDir?: string, fallbackVersionId?: string) => {
+      if (!filePath || !fs.existsSync(filePath)) {
+        return { ok: false, message: '找不到拖入的整合包文件' }
+      }
+      if (!/\.(mrpack|zip)$/i.test(filePath)) {
+        return { ok: false, message: '仅支持拖入 .mrpack 或 .zip 整合包' }
+      }
+      log('info', `拖入整合包：${filePath}`)
+      return runModpackImport(filePath, gameDir, fallbackVersionId)
+    },
+  )
 
   // ---- 启动前体检与修复 ----
   ipcMain.handle('health:check', (_e, versionId?: string) => {
@@ -1057,6 +1087,15 @@ function registerIpc() {
   })
   ipcMain.handle('mods:toggle', (_e, filePath: string, enable: boolean) => toggleMod(undefined, filePath, enable))
   ipcMain.handle('mods:remove', (_e, filePath: string) => deleteMod(filePath))
+  /** 检查目标实例 mods 目录里是否已有同名模组的其他版本 */
+  ipcMain.handle('mods:conflicts', (_e, targetVersionId: string, fileName: string) => {
+    if (!targetVersionId || !fileName) return []
+    try {
+      return findSameModFiles(resourcesTargetDir('mod', targetVersionId), fileName)
+    } catch {
+      return []
+    }
+  })
   ipcMain.handle('mods:checkUpdates', async (_e, gameDir: string | undefined, versionId?: string) => {
     const root = gameDirOf(gameDir)
     const list = scanMods(root, versionId, versionOwnDir(root, versionId))

@@ -56,6 +56,8 @@ export interface ResourceInstallArgs {
   targetVersionId?: string
   /** 已由用户统一确认的必需前置，先于主模组安装 */
   dependencies?: ResourceInstallArgs[]
+  /** 用新下载的文件替换 mods 目录中的同名模组（删除旧版本文件） */
+  replace?: boolean
 }
 
 export interface AccountState {
@@ -88,6 +90,8 @@ export interface LauncherApi {
     optimizeMemory(): Promise<MemoryOptimizeResult>
     /** 测速并返回更快的下载源 */
     testSource(): Promise<{ source: Source; officialMs: number; bmclapiMs: number }>
+    /** 拖入文件的真实磁盘路径（Electron 32+ 需通过 webUtils 获取） */
+    filePath(file: File): string
   }
   appearance: {
     /** 选择并复制背景图片，返回新路径与预览图 */
@@ -200,6 +204,12 @@ export interface LauncherApi {
   modpack: {
     /** 弹出文件选择框并导入整合包（.mrpack / .zip） */
     import(gameDir: string | undefined, fallbackVersionId?: string): Promise<OpResult>
+    /** 直接导入拖入窗口的整合包文件 */
+    importFile(
+      filePath: string,
+      gameDir?: string,
+      fallbackVersionId?: string,
+    ): Promise<OpResult>
   }
   skin: {
     get(accountId: string, force?: boolean): Promise<SkinInfo>
@@ -232,6 +242,8 @@ export interface LauncherApi {
     list(gameDir: string | undefined, versionId?: string): Promise<ModFile[]>
     toggle(filePath: string, enable: boolean): Promise<boolean>
     remove(filePath: string): Promise<boolean>
+    /** 检查目标实例 mods 目录中同名模组的其他版本文件 */
+    conflicts(targetVersionId: string, fileName: string): Promise<string[]>
     openDir(): Promise<void>
     /** 检测可更新模组，返回 文件路径 → 更新信息 的映射 */
     checkUpdates(gameDir: string | undefined, versionId?: string): Promise<Record<string, ModUpdate>>

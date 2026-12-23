@@ -419,6 +419,7 @@ export function Resources() {
     version: ResourceVersion,
     targetVersionId?: string,
     dependencies: ModDependency[] = [],
+    replace = false,
   ) {
     setProgress({ stage: 'resource', message: '准备下载…', current: 0, total: 0 })
     try {
@@ -431,8 +432,9 @@ export function Resources() {
         gameVersion: gameVersion || undefined,
         loader: hit.projectType === 'mod' ? loader || undefined : undefined,
         targetVersionId,
+        replace,
         dependencies: dependencies
-          .filter((dependency) => !dependency.installed && dependency.version)
+          .filter((dependency) => dependency.version)
           .map((dependency) => ({
             projectId: dependency.projectId,
             versionId: dependency.version!.id,
@@ -745,8 +747,15 @@ export function Resources() {
             setPendingMod({ ...pendingMod, targetVersionId: id, dependencies: undefined })
           }
           onCancel={() => setPendingMod(null)}
-          onConfirm={async () => {
+          onConfirm={async (mode) => {
             const pending = pendingMod
+            if (!pending) return
+            // 用户选择保留现有版本时，不下载也不改动现有的同名模组
+            if (mode === 'keep') {
+              setPendingMod(null)
+              toast('已保留现有模组，未安装新版本', 'info')
+              return
+            }
             const targetVersionId = pending.targetVersionId || undefined
             if (!pending.dependencies) {
               setPendingMod({ ...pending, loadingDependencies: true })
@@ -777,6 +786,7 @@ export function Resources() {
               pending.version,
               targetVersionId,
               pending.dependencies,
+              mode === 'replace',
             )
           }}
         />
@@ -808,12 +818,38 @@ function ModTargetModal({
   loadingDependencies?: boolean
   onSelect: (id: string) => void
   onCancel: () => void
-  onConfirm: () => void | Promise<void>
+  onConfirm: (mode: 'install' | 'replace' | 'keep') => void | Promise<void>
   onOpenDependency: (dependency: ModDependency) => void
 }) {
   const version = candidates.find((v) => v.id === targetVersionId) || null
-  const unresolved = dependencies?.filter((item) => !item.installed && !item.version) || []
-  const downloadCount = dependencies?.filter((item) => !item.installed && item.version).length || 0
+  const unresolved = dependencies?.filter((item) => !item.version) || []
+  const downloadCount = dependencies?.filter((item) => item.version).length || 0
+  const incomingFile = (modVersion.files.find((f) => f.primary) || modVersion.files[0])?.filename || ''
+  const [conflicts, setConflicts] = useState<string[]>([])
+  // 检测到同名模组时，由用户决定保留现有版本还是用新下载的版本替换
+  const [keepExisting, setKeepExisting] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    if (!targetVersionId || !incomingFile) {
+      setConflicts([])
+      return
+    }
+    window.api.mods
+      .conflicts(targetVersionId, incomingFile)
+      .then((list) => {
+        if (!cancelled) setConflicts(list)
+      })
+      .catch(() => {
+        if (!cancelled) setConflicts([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [targetVersionId, incomingFile])
+
+  const confirmMode: 'install' | 'replace' | 'keep' =
+    conflicts.length === 0 ? 'install' : keepExisting ? 'keep' : 'replace'
   const compatibility = [
     modVersion.gameVersions.length > 0 ? `游戏版本 ${modVersion.gameVersions.join(' / ')}` : '',
     modVersion.loaders.length > 0
@@ -840,7 +876,7 @@ function ModTargetModal({
           {loadingDependencies && (
             <div className="row muted" style={{ justifyContent: 'center', padding: 10 }}>
               <Icon name="refresh" size={14} className="spin" />
-              正在递归解析必需前置并匹配兼容文件…
+              正在解析必需前置并匹配兼容文件…
             </div>
           )}
           {dependencies && (
@@ -852,7 +888,7 @@ function ModTargetModal({
               </div>
               {dependencies.length === 0 ? (
                 <div className="field-desc" style={{ margin: 0 }}>
-                  该 Mod 无需额外前置，可以直接安装。
+                  所需前置都已在 mods 文件夹中，可以直接安装。
                 </div>
               ) : (
                 <div className="dep-list">
@@ -864,21 +900,13 @@ function ModTargetModal({
                       title={`查看《${dependency.title}》的可用下载版本`}
                       onClick={() => onOpenDependency(dependency)}
                     >
-                      <Icon
-                        name={dependency.installed ? 'check' : dependency.version ? 'download' : 'alert'}
-                        size={14}
-                      />
+                      <Icon name={dependency.version ? 'download' : 'alert'} size={14} />
                       <span className="dep-text">
-                        <span className="dep-name">
-                          {dependency.title}
-                          {dependency.installed && <span className="tag">已安装</span>}
-                        </span>
+                        <span className="dep-name">{dependency.title}</span>
                         <span className="dep-meta">
-                          {dependency.installed
-                            ? '目标实例中已存在同名文件，将跳过下载'
-                            : dependency.version
-                              ? dependency.version.versionNumber
-                              : dependency.error || '没有兼容文件'}
+                          {dependency.version
+                            ? dependency.version.versionNumber
+                            : dependency.error || '没有兼容文件'}
                         </span>
                       </span>
                       <Icon name="chevronRight" size={13} className="dep-arrow" />
@@ -891,6 +919,29 @@ function ModTargetModal({
                   有 {unresolved.length} 个必需前置无法解决，点击对应前置可手动下载后再试。
                 </div>
               )}
+            </div>
+          )}
+          {conflicts.length > 0 && (
+            <div className="conflict-plan">
+              <div className="row-name" style={{ fontSize: 12.5 }}>
+                检测到同名模组
+                <span className="tag">{conflicts.length} 个</span>
+              </div>
+              <div className="conflict-files">
+                {conflicts.map((name) => (
+                  <span key={name} title={name}>
+                    {name}
+                  </span>
+                ))}
+              </div>
+              <label className="conflict-option">
+                <input type="radio" checked={!keepExisting} onChange={() => setKeepExisting(false)} />
+                用新版本替换：下载后删除上面的旧文件
+              </label>
+              <label className="conflict-option">
+                <input type="radio" checked={keepExisting} onChange={() => setKeepExisting(true)} />
+                保留现有版本：放弃本次下载
+              </label>
             </div>
           )}
           <div style={{ fontSize: 12.5 }}>
@@ -939,16 +990,18 @@ function ModTargetModal({
             <button
               className="btn primary"
               disabled={!version || loadingDependencies || unresolved.length > 0}
-              onClick={onConfirm}
+              onClick={() => onConfirm(confirmMode)}
             >
               <Icon name={loadingDependencies ? 'refresh' : 'download'} size={14} className={loadingDependencies ? 'spin' : undefined} />
               {loadingDependencies
                 ? '正在解析…'
-                : dependencies
-                  ? downloadCount > 0
-                    ? `安装主 Mod 与 ${downloadCount} 个前置`
-                    : '安装到此文件夹'
-                  : '检查前置并安装'}
+                : confirmMode === 'keep'
+                  ? '保留现有版本'
+                  : dependencies
+                    ? downloadCount > 0
+                      ? `安装主 Mod 与 ${downloadCount} 个前置`
+                      : '安装到此文件夹'
+                    : '检查前置并安装'}
             </button>
           </div>
         </div>
