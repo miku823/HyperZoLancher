@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { Icon } from '../components/icons'
 import { AccountAvatar } from '../components/SkinAvatar'
 import { FeatureDrawer } from '../components/FeatureDrawer'
+import { DownloadCenter } from '../components/DownloadCenter'
 import { HealthPanel } from '../components/HealthPanel'
 import { VersionPicker } from '../components/VersionPicker'
 import { useStore } from '../store/useStore'
@@ -172,7 +173,10 @@ export function Home() {
             </div>
           )}
 
-          <HealthPanel />
+          <div className="home-health-row">
+            <HealthPanel />
+            <DownloadCenter />
+          </div>
 
           <div className="home-side-bottom">
             <button className="home-card logs-card" data-tone="violet" onClick={() => setPage('logs')} title="查看启动输出与错误">

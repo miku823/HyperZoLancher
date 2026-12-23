@@ -620,6 +620,7 @@ function InstallModal({ onClose }: { onClose: () => void }) {
   const toast = useStore((s) => s.toast)
   const saveConfig = useStore((s) => s.saveConfig)
   const setProgress = useStore((s) => s.setProgress)
+  const setPage = useStore((s) => s.setPage)
 
   const [tab, setTab] = useState<'vanilla' | 'fabric' | 'quilt' | 'forge' | 'neoforge'>('vanilla')
   const [manifest, setManifest] = useState<RemoteVersion[]>([])
@@ -813,6 +814,9 @@ function InstallModal({ onClose }: { onClose: () => void }) {
   async function installVanilla(id: string, name?: string) {
     setInstalling(id)
     setProgress({ stage: 'prepare', message: '准备安装…', current: 0, total: 0 })
+    // 开始下载后回到主页，在下载任务卡片中查看进度
+    setPage('home')
+    onClose()
     const res = await window.api.versions.install(
       id,
       config.gameDir || undefined,
@@ -843,6 +847,8 @@ function InstallModal({ onClose }: { onClose: () => void }) {
     const label = isQuilt ? 'Quilt' : 'Fabric'
     setInstalling(isQuilt ? 'quilt' : 'fabric')
     setProgress({ stage: 'prepare', message: `准备安装 ${label}…`, current: 0, total: 0 })
+    setPage('home')
+    onClose()
     const res = isQuilt
       ? await window.api.versions.installQuilt(
           loomMc,
@@ -904,6 +910,8 @@ function InstallModal({ onClose }: { onClose: () => void }) {
     const label = tab === 'forge' ? 'Forge' : 'NeoForge'
     setInstalling(tab)
     setProgress({ stage: 'prepare', message: `准备安装 ${label}…`, current: 0, total: 0 })
+    setPage('home')
+    onClose()
     const res =
       tab === 'forge'
         ? await window.api.versions.installForge(

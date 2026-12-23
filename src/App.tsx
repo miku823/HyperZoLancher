@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar } from './components/Sidebar'
 import { Toasts } from './components/Toasts'
-import { DownloadCenter } from './components/DownloadCenter'
 import { Icon } from './components/icons'
 import { Home } from './pages/Home'
 import { Account } from './pages/Account'
@@ -190,7 +189,6 @@ export default function App() {
           {page === 'logs' && <Logs />}
         </main>
       </div>
-      <DownloadCenter />
       {dragging && !importingPack && (
         <div className="drop-overlay">
           <div className="drop-box">
