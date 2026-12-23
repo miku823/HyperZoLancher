@@ -3,7 +3,7 @@
 一个简洁的 Minecraft 启动器，基于 Electron + React + TypeScript 构建。
 支持原版与主流模组加载器安装、正版 / 离线 / 外置登录、Modrinth 与 CurseForge 资源下载、整合包导入以及实时下载与启动进度显示。
 
-- 版本：1.1.0
+- 版本：1.1.5
 - 平台：Windows（仅提供便携版）
 - 数据独立：便携版所有配置、账号、游戏文件都与 exe 放在同一目录，复制整个文件夹即可迁移
 
@@ -100,19 +100,6 @@
 
 ---
 
-## 技术栈
-
-| 分类 | 技术 |
-| --- | --- |
-| 桌面框架 | Electron 33 |
-| 构建工具 | Vite 6 + vite-plugin-electron |
-| 界面 | React 18 + TypeScript 5.7 |
-| 状态管理 | Zustand 5 |
-| 压缩处理 | adm-zip |
-| 打包 | electron-builder 25（portable） |
-
----
-
 ## 目录结构
 
 ```
@@ -163,53 +150,6 @@ plain-launcher/
 └─ vite.config.ts
 ```
 
----
-
-## 开发
-
-环境要求：Node.js 18+、Windows。
-
-```bash
-npm install
-npm run dev
-```
-
-`npm run dev` 会同时启动 Vite 开发服务器与 Electron 主进程，修改渲染层代码支持热更新。
-
-仅做类型检查：
-
-```bash
-npx tsc --noEmit
-```
-
-生产构建（生成 `dist/` 与 `dist-electron/`）：
-
-```bash
-npm run build
-```
-
----
-
-## 打包
-
-项目只输出便携版：
-
-```bash
-npm run dist
-```
-
-产物路径：`release/HyperZoLauncher 1.1.0.exe`
-
-如果 electron-builder 下载二进制文件较慢，可以先设置镜像与缓存目录再执行打包：
-
-```powershell
-$env:ELECTRON_BUILDER_CACHE = "$PWD\.eb-cache"
-$env:ELECTRON_BUILDER_BINARIES_MIRROR = "https://npmmirror.com/mirrors/electron-builder-binaries/"
-$env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
-node node_modules\electron-builder\cli.js --win portable --publish never
-```
-
----
 
 ## 数据目录
 
@@ -228,30 +168,6 @@ HyperZoLauncher-Data/
 
 ---
 
-## 配置说明
-
-### 微软正版登录
-
-启动器内置了一个 Azure 应用（客户端）ID，开箱即可登录。若要使用自己的应用：
-
-1. 在 [Azure 门户](https://portal.azure.com/) 注册应用，账户类型选择支持个人 Microsoft 账号
-2. 平台选择「移动和桌面应用程序」，启用公共客户端流
-3. 重定向 URI 填写 `http://localhost`（启动器回调使用动态端口，无需填写端口与路径）
-4. 将「应用程序(客户端) ID」填入设置页的微软登录配置
-
-若登录失败，界面会提示具体的 AADSTS 错误码及中文说明。
-
-### CurseForge
-
-CurseForge 的搜索与下载接口需要 API Key。获取方式：
-
-1. 访问 [CurseForge 开发者控制台](https://console.curseforge.com/) 申请 API Key
-2. 在设置页填入 Key 并保存，程序会校验有效性
-3. 未填写 Key 时自动使用社区 MCIM 公共代理（`mod.mcimirror.top`），不可用时回退 `api.curse.tools`
-
-### 下载源
-
-原版游戏下载支持「官方源」与「BMCLAPI 镜像」，默认使用 BMCLAPI，国内网络更稳定。
 
 ### 启动器更新
 
