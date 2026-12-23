@@ -7,8 +7,10 @@ import type {
   LauncherUpdate,
   MemoryOptimizeResult,
   LocalVersion,
+  ModEnvOverview,
   ModFile,
   ModUpdate,
+  ModUpdatePolicy,
   RemoteVersion,
   SystemInfo,
   DownloadProgress,
@@ -249,6 +251,27 @@ export interface LauncherApi {
     checkUpdates(gameDir: string | undefined, versionId?: string): Promise<Record<string, ModUpdate>>
     /** 更新单个模组到指定版本，cancelled 表示用户取消了下载 */
     update(filePath: string, update: ModUpdate): Promise<{ ok: boolean; cancelled: boolean }>
+    /** Mod 环境总览：同名重复与缺失前置 */
+    environment(gameDir: string | undefined, versionId?: string): Promise<ModEnvOverview>
+    /** 读取全部 Mod 更新策略 */
+    updatePolicies(): Promise<ModUpdatePolicy[]>
+    setUpdatePolicy(
+      policy: Omit<ModUpdatePolicy, 'updatedAt'>,
+    ): Promise<ModUpdatePolicy[]>
+    clearUpdatePolicy(key: string): Promise<ModUpdatePolicy[]>
+    clearAllUpdatePolicies(): Promise<ModUpdatePolicy[]>
+    /** 安全模式：禁用全部 Mod，返回禁用数量 */
+    enterSafeMode(gameDir: string | undefined, versionId?: string): Promise<number>
+    exitSafeMode(): Promise<number>
+    /** 拖入的 .jar 安装到当前实例；replace 为真时删除同名旧版本 */
+    importFile(
+      filePath: string,
+      gameDir: string | undefined,
+      versionId: string | undefined,
+      replace: boolean,
+    ): Promise<{ ok: boolean; message: string; conflicts?: string[] }>
+    /** 导出 Mod 列表文本，返回保存路径（取消时为空字符串） */
+    exportList(gameDir: string | undefined, versionId?: string): Promise<string>
   }
   instances: {
     backup(versionId?: string): Promise<{ ok: boolean; message: string; file?: string }>

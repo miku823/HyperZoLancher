@@ -39,4 +39,6 @@ export const DEFAULT_CONFIG: LauncherConfig = {
   proxyUrl: '',
   javaDeepPaths: [],
   javaIgnoredPaths: [],
+  autoCheckModUpdates: true,
+  instanceOrder: [],
 }

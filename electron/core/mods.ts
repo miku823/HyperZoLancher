@@ -6,13 +6,30 @@ import { modsDir, resolveGameDir, ensureDir } from './paths'
 import { downloadFile } from './download'
 import { netFetch } from './http'
 import { isCancelled } from './cancel'
-import type { DownloadProgress, ModFile, ModUpdate } from '../../src/shared/types'
+import type {
+  DownloadProgress,
+  ModEnvOverview,
+  ModFile,
+  ModUpdate,
+  ModUpdatePolicy,
+} from '../../src/shared/types'
+import { loadModUpdatePolicies } from './modUpdatePolicy'
 
 interface ModMeta {
   name?: string
   version?: string
   loader?: string
+  /** Mod ID，用于判断前置是否已安装 */
+  id?: string
+  /** 必需前置 ID 列表（仅 Fabric / Quilt 声明较可靠） */
+  depends?: string[]
 }
+
+/** 让出事件循环，避免批量读取 Jar 时阻塞主进程导致界面无响应 */
+const yieldTick = () => new Promise<void>((resolve) => setImmediate(resolve))
+
+/** 按文件大小与修改时间缓存解析结果，重复扫描时不再解压未变化的 Jar */
+const metaCache = new Map<string, { size: number; mtimeMs: number; meta: ModMeta }>()
 
 /**
  * 去掉扩展名、括号说明与版本号，得到用于判断「同名模组」的键。
@@ -44,9 +61,13 @@ export function findSameModFiles(modsDirPath: string, incomingFile: string): str
   }
 }
 
-function readMeta(jarPath: string): ModMeta {
+async function readMeta(jarPath: string, size: number, mtimeMs: number): Promise<ModMeta> {
+  const cached = metaCache.get(jarPath)
+  if (cached && cached.size === size && cached.mtimeMs === mtimeMs) return cached.meta
+
+  let meta: ModMeta = {}
   try {
-    const zip = new AdmZip(jarPath)
+    const zip = new AdmZip(await fs.promises.readFile(jarPath))
     const read = (entry: string) => {
       const e = zip.getEntry(entry)
       return e ? e.getData().toString('utf8') : null
@@ -55,34 +76,59 @@ function readMeta(jarPath: string): ModMeta {
     const fabric = read('fabric.mod.json')
     if (fabric) {
       const j = JSON.parse(fabric)
-      return { name: j.name || j.id, version: j.version, loader: 'fabric' }
-    }
-    const quilt = read('quilt.mod.json')
-    if (quilt) {
-      const j = JSON.parse(quilt)
-      return { name: j.quilt_loader?.metadata?.name, version: j.quilt_loader?.version, loader: 'quilt' }
-    }
-    const toml = read('META-INF/mods.toml') || read('META-INF/neoforge.mods.toml')
-    if (toml) {
-      const name = toml.match(/displayName\s*=\s*"([^"]+)"/)?.[1]
-      const version = toml.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1]
-      const loader = /neoforge/i.test(toml) ? 'neoforge' : 'forge'
-      return { name, version, loader }
-    }
-    const mcmod = read('mcmod.info')
-    if (mcmod) {
-      try {
-        const arr = JSON.parse(mcmod.replace(/^\uFEFF/, ''))
-        const first = Array.isArray(arr) ? arr[0] : arr.modList?.[0]
-        if (first) return { name: first.name, version: first.version, loader: 'forge' }
-      } catch {
-        /* 非标准格式忽略 */
+      meta = {
+        name: j.name || j.id,
+        version: j.version,
+        loader: 'fabric',
+        id: j.id,
+        depends: Object.keys(j.depends || {}),
+      }
+    } else {
+      const quilt = read('quilt.mod.json')
+      if (quilt) {
+        const j = JSON.parse(quilt)
+        meta = {
+          name: j.quilt_loader?.metadata?.name,
+          version: j.quilt_loader?.version,
+          loader: 'quilt',
+          id: j.quilt_loader?.id,
+          depends: Object.keys(j.quilt_loader?.depends || {}),
+        }
+      } else {
+        const toml = read('META-INF/mods.toml') || read('META-INF/neoforge.mods.toml')
+        if (toml) {
+          meta = {
+            name: toml.match(/displayName\s*=\s*"([^"]+)"/)?.[1],
+            version: toml.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1],
+            loader: /neoforge/i.test(toml) ? 'neoforge' : 'forge',
+            id: toml.match(/^\s*modId\s*=\s*"([^"]+)"/m)?.[1],
+          }
+        } else {
+          const mcmod = read('mcmod.info')
+          if (mcmod) {
+            try {
+              const arr = JSON.parse(mcmod.replace(/^\uFEFF/, ''))
+              const first = Array.isArray(arr) ? arr[0] : arr.modList?.[0]
+              if (first) {
+                meta = {
+                  name: first.name,
+                  version: first.version,
+                  loader: 'forge',
+                  id: first.modid,
+                }
+              }
+            } catch {
+              /* 非标准格式忽略 */
+            }
+          }
+        }
       }
     }
   } catch {
     /* 损坏的 jar 直接忽略元数据 */
   }
-  return {}
+  metaCache.set(jarPath, { size, mtimeMs, meta })
+  return meta
 }
 
 function prettyName(fileName: string): string {
@@ -92,7 +138,11 @@ function prettyName(fileName: string): string {
     .replace(/[-_]/g, ' ')
 }
 
-export function scanMods(gameDirInput?: string, versionId?: string, isolated = false): ModFile[] {
+export async function scanMods(
+  gameDirInput?: string,
+  versionId?: string,
+  isolated = false,
+): Promise<ModFile[]> {
   const gameDir = resolveGameDir(gameDirInput)
   const versionMods = versionId ? path.join(gameDir, 'versions', versionId, 'mods') : ''
   const dirs: string[] = []
@@ -106,7 +156,7 @@ export function scanMods(gameDirInput?: string, versionId?: string, isolated = f
     if (!fs.existsSync(dir)) continue
     let entries: fs.Dirent[]
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true })
+      entries = await fs.promises.readdir(dir, { withFileTypes: true })
     } catch {
       continue
     }
@@ -117,26 +167,191 @@ export function scanMods(gameDirInput?: string, versionId?: string, isolated = f
       if (seen.has(full)) continue
       seen.add(full)
       const enabled = !e.name.toLowerCase().endsWith('.disabled')
-      const meta = enabled ? readMeta(full) : {}
       let size = 0
+      let mtimeMs = 0
       try {
-        size = fs.statSync(full).size
+        const stat = await fs.promises.stat(full)
+        size = stat.size
+        mtimeMs = stat.mtimeMs
       } catch {
         /* ignore */
       }
+      const meta = enabled && size > 0 ? await readMeta(full, size, mtimeMs) : {}
       result.push({
         fileName: e.name,
         path: full,
         size,
         enabled,
         displayName: meta.name || prettyName(e.name),
+        key: modFileKey(e.name),
         loader: meta.loader,
         version: meta.version,
       })
+      // 每个文件后让出事件循环，保持界面与其它请求的响应
+      await yieldTick()
     }
   }
   result.sort((a, b) => a.displayName.localeCompare(b.displayName))
   return result
+}
+
+/** 读取单个 Mod 的元数据（含 Mod ID 与必需前置） */
+export async function readModMeta(filePath: string): Promise<ModMeta> {
+  try {
+    const stat = await fs.promises.stat(filePath)
+    return await readMeta(filePath, stat.size, stat.mtimeMs)
+  } catch {
+    return {}
+  }
+}
+
+/** 加载器自身与 Fabric API 模块名，不参与「缺失前置」判断 */
+const BUILTIN_DEPENDS = new Set([
+  'minecraft',
+  'java',
+  'fabricloader',
+  'fabric-loader',
+  'fabric',
+  'quilt_loader',
+  'quilt',
+  'forge',
+  'neoforge',
+])
+
+function isBuiltinDepend(id: string): boolean {
+  const key = id.toLowerCase()
+  if (BUILTIN_DEPENDS.has(key)) return true
+  // Fabric API 的子模块由 fabric-api 提供，避免误报
+  if (key === 'fabric-api' || key === 'fabric-language-kotlin') return false
+  return /^(fabric|quilt)-/.test(key)
+}
+
+/** Mod 环境总览：同名重复、未安装的必需前置（仅能可靠解析的加载器） */
+export async function modsEnvironment(mods: ModFile[]): Promise<ModEnvOverview> {
+  const groups = new Map<string, string[]>()
+  const metas: Array<{ mod: ModFile; meta: ModMeta }> = []
+  for (const mod of mods) {
+    const key = modFileKey(mod.fileName)
+    const group = groups.get(key) || []
+    group.push(mod.fileName)
+    groups.set(key, group)
+    metas.push({ mod, meta: await readModMeta(mod.path) })
+    await yieldTick()
+  }
+  // 禁用的文件不提供前置能力
+  const provided = new Set<string>()
+  for (const { mod, meta } of metas) {
+    if (!mod.enabled || !meta.id) continue
+    provided.add(meta.id.toLowerCase())
+  }
+  const missingDeps: Array<{ mod: string; requires: string[] }> = []
+  for (const { mod, meta } of metas) {
+    if (!mod.enabled || !meta.depends?.length) continue
+    const requires = meta.depends.filter(
+      (id) => id && !isBuiltinDepend(id) && !provided.has(id.toLowerCase()),
+    )
+    if (requires.length) missingDeps.push({ mod: mod.fileName, requires })
+  }
+  return {
+    duplicates: [...groups.entries()]
+      .filter(([, files]) => files.length > 1)
+      .map(([, files]) => ({ name: files[0], files })),
+    missingDeps,
+  }
+}
+
+/** 安全模式：本次运行期间禁用的文件，游戏退出后自动恢复 */
+let safeModeFiles: string[] = []
+
+export function safeModeActive(): boolean {
+  return safeModeFiles.length > 0
+}
+
+/** 禁用指定目录下所有启用的 Mod，返回禁用数量 */
+export function enterSafeMode(modsDirPath: string): number {
+  exitSafeMode()
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(modsDirPath, { withFileTypes: true })
+  } catch {
+    return 0
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !/\.jar$/i.test(entry.name)) continue
+    const source = path.join(modsDirPath, entry.name)
+    const target = `${source}.disabled`
+    try {
+      fs.renameSync(source, target)
+      safeModeFiles.push(target)
+    } catch {
+      /* 单个文件失败不影响其它 */
+    }
+  }
+  return safeModeFiles.length
+}
+
+/** 恢复安全模式禁用的文件，返回恢复数量 */
+export function exitSafeMode(): number {
+  let count = 0
+  for (const file of safeModeFiles) {
+    try {
+      const target = file.replace(/\.disabled$/i, '')
+      if (fs.existsSync(file)) {
+        fs.renameSync(file, target)
+        count++
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  safeModeFiles = []
+  return count
+}
+
+/** 把外部 .jar 复制到 mods 目录；replace 为真时删除同名模组的旧版本 */
+export async function importModFile(
+  sourcePath: string,
+  modsDirPath: string,
+  replace: boolean,
+): Promise<{ ok: boolean; message: string; conflicts?: string[] }> {
+  const name = path.basename(sourcePath)
+  if (!/\.jar$/i.test(name)) return { ok: false, message: '只支持拖入 .jar 格式的模组文件' }
+  const dir = ensureDir(modsDirPath)
+  const conflicts = findSameModFiles(dir, name)
+  if (conflicts.length && !replace) {
+    return { ok: false, message: `检测到同名模组：${conflicts.join('、')}`, conflicts }
+  }
+  if (replace) {
+    for (const file of conflicts) {
+      try {
+        fs.rmSync(path.join(dir, file), { force: true })
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  await fs.promises.copyFile(sourcePath, path.join(dir, name))
+  return { ok: true, message: `已安装 ${name}` }
+}
+
+/** 生成可分享的 Mod 列表文本 */
+export function modListText(mods: ModFile[], versionId: string): string {
+  const lines = [
+    `# HyperZoLauncher Mod 列表`,
+    ``,
+    `- 实例：${versionId || '未选择'}`,
+    `- 数量：${mods.length}（启用 ${mods.filter((m) => m.enabled).length}）`,
+    `- 导出时间：${new Date().toLocaleString('zh-CN')}`,
+    ``,
+    '| 状态 | 名称 | 版本 | 加载器 | 文件名 |',
+    '| --- | --- | --- | --- | --- |',
+  ]
+  for (const mod of mods) {
+    lines.push(
+      `| ${mod.enabled ? '启用' : '禁用'} | ${mod.displayName} | ${mod.version || '-'} | ${mod.loader || '-'} | ${mod.fileName} |`,
+    )
+  }
+  return lines.join('\r\n')
 }
 
 export function toggleMod(gameDirInput: string | undefined, filePath: string, enable: boolean): boolean {
@@ -188,13 +403,21 @@ async function modrinth<T>(url: string): Promise<T | null> {
   return (await res.json()) as T
 }
 
-function fileSha1(filePath: string): string {
-  return crypto.createHash('sha1').update(fs.readFileSync(filePath)).digest('hex')
+/** 用流式计算 SHA1，避免一次性读入整个 Jar 阻塞主进程 */
+async function fileSha1(filePath: string): Promise<string> {
+  const hash = crypto.createHash('sha1')
+  await new Promise<void>((resolve, reject) => {
+    const stream = fs.createReadStream(filePath)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('error', reject)
+    stream.on('end', () => resolve())
+  })
+  return hash.digest('hex')
 }
 
 /** 用文件 SHA1 在 Modrinth 反查所属项目，再筛选同一游戏版本 / 加载器下的最新文件 */
 async function findModUpdate(mod: ModFile): Promise<ModUpdate | null> {
-  const hash = fileSha1(mod.path)
+  const hash = await fileSha1(mod.path)
   const matched = await modrinth<RawUpdateVersion>(
     `${MODRINTH_API}/version_file/${hash}?algorithm=sha1`,
   )
@@ -233,15 +456,22 @@ async function findModUpdate(mod: ModFile): Promise<ModUpdate | null> {
 export async function checkModUpdates(mods: ModFile[]): Promise<Record<string, ModUpdate>> {
   const result: Record<string, ModUpdate> = {}
   const queue = mods.slice()
+  const policies = loadModUpdatePolicies()
   let errors = 0
 
   const worker = async () => {
     for (;;) {
       const mod = queue.shift()
       if (!mod) return
+      const policy = policies[modFileKey(mod.fileName)]
+      // 已锁定更新的 Mod 不再参与检测
+      if (policy?.mode === 'lock') continue
       try {
         const update = await findModUpdate(mod)
-        if (update) result[mod.path] = update
+        if (!update) continue
+        // 已忽略该候选版本时跳过；出现更新的版本仍会提示
+        if (policy?.mode === 'ignore' && policy.versionId === update.versionId) continue
+        result[mod.path] = update
       } catch {
         errors++
       }

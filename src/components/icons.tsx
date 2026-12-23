@@ -145,6 +145,18 @@ const P: Record<string, ReactElement> = {
       <path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1.1-1.1" />
     </>
   ),
+  shield: (
+    <>
+      <path d="M12 3.2 19 6v5.6c0 4.1-2.8 7.3-7 9.2-4.2-1.9-7-5.1-7-9.2V6l7-2.8Z" />
+      <path d="m9 12 2 2 4-4" />
+    </>
+  ),
+  pin: (
+    <>
+      <path d="M9.2 3.8h5.6l-.7 5 3 3v2H6.9v-2l3-3-.7-5Z" />
+      <path d="M12 13.8V21" />
+    </>
+  ),
 }
 
 export interface IconProps extends Omit<SVGProps<SVGSVGElement>, 'name'> {

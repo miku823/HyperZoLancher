@@ -1,10 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import fs from 'node:fs'
+import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { beginJob, cancelJob, endJob, isCancelled, pauseJob, resumeJob } from './cancel'
+import { APP_DIR, ensureDir } from './paths'
 import type {
   DownloadProgress,
   DownloadTask,
   DownloadTaskKind,
+  DownloadTaskRestore,
 } from '../../src/shared/types'
 
 export interface DownloadTaskResult {
@@ -28,6 +32,84 @@ const tasks = new Map<string, InternalTask>()
 const context = new AsyncLocalStorage<InternalTask>()
 let sink: ((tasks: DownloadTask[]) => void) | null = null
 
+/** 重启后重放任务所需的能力，由主进程注册（任务详情存于任务记录中） */
+type TaskRestorer = (task: DownloadTask, signal: AbortSignal) => Promise<DownloadTaskResult>
+let restorer: TaskRestorer | null = null
+
+export function setDownloadTaskRestorer(fn: TaskRestorer | null): void {
+  restorer = fn
+}
+
+/** 任务历史文件：重启后仍能看到上次的任务记录 */
+const HISTORY_FILE = path.join(APP_DIR, 'download-tasks.json')
+let persistTimer: ReturnType<typeof setTimeout> | null = null
+
+function writeHistory(): void {
+  if (persistTimer) return
+  persistTimer = setTimeout(() => {
+    persistTimer = null
+    flushDownloadTaskHistory()
+  }, 600)
+  // 不阻止进程退出
+  ;(persistTimer as unknown as { unref?: () => void }).unref?.()
+}
+
+/** 立即写入任务历史（退出前调用） */
+export function flushDownloadTaskHistory(): void {
+  if (persistTimer) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
+  try {
+    ensureDir(APP_DIR)
+    fs.writeFileSync(HISTORY_FILE, JSON.stringify(snapshot().slice(0, 60), null, 2), 'utf8')
+  } catch {
+    /* 写入失败不影响下载 */
+  }
+}
+
+/** 启动时载入上次的任务记录；中断的任务标记为失败并提示重新发起 */
+export function loadPersistedDownloadTasks(): void {
+  let records: DownloadTask[] = []
+  try {
+    const parsed = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'))
+    if (Array.isArray(parsed)) records = parsed as DownloadTask[]
+  } catch {
+    return
+  }
+  for (const record of records) {
+    if (!record?.id || tasks.has(record.id)) continue
+    const interrupted = record.status === 'running' || record.status === 'paused'
+    // 有重放描述符的任务可以在重启后继续下载，其余只能重新发起
+    const resumable = interrupted && !!record.restore
+    const task: DownloadTask = {
+      ...record,
+      status: interrupted ? 'failed' : record.status,
+      restored: true,
+      error: interrupted && !resumable ? '启动器关闭导致任务中断' : record.error,
+      message: interrupted
+        ? resumable
+          ? '上次运行未完成，可继续下载'
+          : '上次运行未完成，请在对应页面重新发起'
+        : record.message,
+      progress: {
+        ...record.progress,
+        speed: 0,
+        stage: interrupted ? 'error' : record.progress?.stage,
+      },
+    }
+    tasks.set(task.id, {
+      task,
+      worker: async (signal) => {
+        if (!resumable || !restorer) return { ok: false, message: '该任务无法继续，请重新发起' }
+        return await restorer(task, signal)
+      },
+      running: false,
+    })
+  }
+  emit()
+}
+
 function snapshot(): DownloadTask[] {
   return [...tasks.values()]
     .map((item) => ({
@@ -39,6 +121,7 @@ function snapshot(): DownloadTask[] {
 
 function emit(): void {
   sink?.(snapshot())
+  writeHistory()
 }
 
 export function setDownloadTaskSink(next: ((tasks: DownloadTask[]) => void) | null): void {
@@ -123,6 +206,7 @@ export function runDownloadTask<T extends DownloadTaskResult>(
   kind: DownloadTaskKind,
   title: string,
   worker: Worker<T>,
+  restore?: DownloadTaskRestore,
 ): Promise<T> {
   const now = Date.now()
   const item: InternalTask = {
@@ -134,6 +218,7 @@ export function runDownloadTask<T extends DownloadTaskResult>(
       progress: { stage: 'prepare', message: '准备下载…', current: 0, total: 0 },
       createdAt: now,
       updatedAt: now,
+      ...(restore ? { restore } : {}),
     },
     worker: worker as Worker<DownloadTaskResult>,
     running: false,
@@ -182,6 +267,8 @@ export function retryDownloadTask(id: string): Promise<DownloadTaskResult> | nul
   if (!item || item.running || (item.task.status !== 'failed' && item.task.status !== 'cancelled')) {
     return null
   }
+  // 上次运行恢复的记录只有在带有重放描述符时才能继续
+  if (item.task.restored && !item.task.restore) return null
   return execute(item)
 }
 

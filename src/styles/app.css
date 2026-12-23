@@ -506,6 +506,8 @@
   display: flex;
   align-items: stretch;
   gap: 12px;
+  /* 允许内容按卡片宽度收缩，避免长文案撑破面板 */
+  min-width: 0;
 }
 .health-rows {
   flex: 1;
@@ -522,12 +524,16 @@
   min-width: 0;
 }
 .health-dot {
-  width: 18px;
-  height: 18px;
+  /* 小圆点：固定正方形并锁定比例，避免被 flex 拉伸成椭圆 */
+  width: 13px;
+  height: 13px;
+  flex: 0 0 13px;
+  aspect-ratio: 1 / 1;
+  box-sizing: border-box;
+  padding: 0;
   border-radius: 50%;
   display: grid;
   place-items: center;
-  flex-shrink: 0;
 }
 .health-dot.ok {
   color: var(--green);
@@ -541,6 +547,7 @@
   color: var(--red);
   background: color-mix(in srgb, var(--red) 12%, transparent);
 }
+/* 尚未体检时 health-dot 不带状态类，仅作为对齐占位，不显示圆圈 */
 .health-row-text {
   flex: 1;
   min-width: 0;
@@ -554,6 +561,7 @@
   font-size: 11px;
   color: var(--text-3);
   margin-top: 2px;
+  min-height: 14px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -579,6 +587,12 @@
 
 .home-health-row > .health-panel {
   flex: 1 1 50%;
+  min-width: 0;
+}
+
+/* .home-card 的 align-items:center 会覆盖体检面板的纵向排列，这里提高优先级修正 */
+.home-card.health-panel {
+  align-items: stretch;
   min-width: 0;
 }
 

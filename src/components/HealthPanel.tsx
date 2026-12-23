@@ -1,7 +1,15 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Icon } from './icons'
 import { useStore } from '../store/useStore'
-import type { HealthReport } from '../shared/types'
+
+/** 体检的五项固定条目；未体检时不显示圆圈，只保留占位对齐 */
+const CHECKS: Array<{ id: string; title: string }> = [
+  { id: 'java', title: 'Java 运行时' },
+  { id: 'version', title: '游戏版本' },
+  { id: 'mods', title: 'Mod 文件' },
+  { id: 'memory', title: '内存' },
+  { id: 'disk', title: '磁盘空间' },
+]
 
 /** 主页右侧的启动体检：左侧列出检查条目，右侧提供重新检测与启动修复 */
 export function HealthPanel() {
@@ -10,32 +18,30 @@ export function HealthPanel() {
   const saveConfig = useStore((s) => s.saveConfig)
   const refreshJava = useStore((s) => s.refreshJava)
   const refreshVersions = useStore((s) => s.refreshVersions)
-  const healthTick = useStore((s) => s.healthTick)
-  const [report, setReport] = useState<HealthReport | null>(null)
+  const healthReport = useStore((s) => s.healthReport)
+  const healthVersionId = useStore((s) => s.healthVersionId)
+  const setHealth = useStore((s) => s.setHealth)
   const [loading, setLoading] = useState(false)
   const [repairing, setRepairing] = useState(false)
 
   const versionId = config.selectedVersion
+  // 只在启动游戏时自动体检，这里展示最近一次结果
+  const report = healthVersionId === versionId ? healthReport : null
 
-  const runCheck = useCallback(async () => {
+  async function runCheck() {
     if (!versionId) {
-      setReport(null)
+      setHealth(null, '')
       return
     }
     setLoading(true)
     try {
-      setReport(await window.api.health.check(versionId))
+      setHealth(await window.api.health.check(versionId), versionId)
     } catch (err) {
       toast(`体检失败：${(err as Error).message}`, 'error')
     } finally {
       setLoading(false)
     }
-    // healthTick 变化时说明启动被体检拦截，需要重新检查
-  }, [versionId, toast, healthTick])
-
-  useEffect(() => {
-    void runCheck()
-  }, [runCheck])
+  }
 
   async function repairAll() {
     setRepairing(true)
@@ -58,9 +64,9 @@ export function HealthPanel() {
   const summary = !versionId
     ? '请先选择游戏版本'
     : loading && !report
-      ? '正在检查 Java、游戏文件与 Mod…'
+      ? '正在检查 Java、游戏文件、Mod、内存与磁盘…'
       : !report
-        ? '尚未检查'
+        ? '启动游戏时会自动检查'
         : report.ok
           ? '环境正常，可以启动'
           : `发现 ${errors.length} 项需要处理的问题`
@@ -81,46 +87,38 @@ export function HealthPanel() {
 
       <div className="health-panel-body">
         <div className="health-rows">
-          {report ? (
-            report.checks.map((check) => (
-              <div className="health-row" key={check.id}>
-                <span className={`health-dot ${check.status}`}>
-                  <Icon
-                    name={check.status === 'ok' ? 'check' : check.status === 'warn' ? 'info' : 'alert'}
-                    size={11}
-                  />
+          {CHECKS.map((item) => {
+            const check = report?.checks.find((entry) => entry.id === item.id)
+            return (
+              <div className="health-row" key={item.id}>
+                <span className={check ? `health-dot ${check.status}` : 'health-dot'}>
+                  {check && (
+                    <Icon
+                      name={
+                        check.status === 'ok' ? 'check' : check.status === 'warn' ? 'info' : 'alert'
+                      }
+                      size={9}
+                    />
+                  )}
                 </span>
                 <div className="health-row-text">
-                  <div className="health-row-title">{check.title}</div>
-                  <div className="health-row-desc" title={check.detail || check.message}>
-                    {check.message}
+                  <div className="health-row-title">{check?.title || item.title}</div>
+                  <div
+                    className="health-row-desc"
+                    title={check ? check.detail || check.message : undefined}
+                  >
+                    {check ? check.message : ''}
                   </div>
                 </div>
               </div>
-            ))
-          ) : (
-            <div className="health-row">
-              <span className="health-dot warn">
-                <Icon
-                  name={loading ? 'refresh' : 'info'}
-                  size={11}
-                  className={loading ? 'spin' : undefined}
-                />
-              </span>
-              <div className="health-row-text">
-                <div className="health-row-title">{loading ? '正在体检' : '尚未体检'}</div>
-                <div className="health-row-desc">
-                  {versionId ? '点击右侧「重新检测」开始检查' : '请先选择游戏版本'}
-                </div>
-              </div>
-            </div>
-          )}
+            )
+          })}
         </div>
 
         <div className="health-actions">
           <button
             className="btn sm"
-            title="重新检查 Java、游戏文件与 Mod 环境"
+            title="重新检查 Java、游戏文件、Mod、内存与磁盘"
             disabled={loading || repairing || !versionId}
             onClick={() => void runCheck()}
           >

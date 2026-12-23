@@ -14,7 +14,7 @@ import type {
 import { isCancelled, throwIfCancelled } from './cancel'
 import { downloadFile, ensureVersionJson } from './download'
 import { detectJava, pickJava, probeJava, requiredJavaMajor } from './java'
-import { librariesDir, versionsDir } from './paths'
+import { librariesDir, versionsDir, totalMemoryMB, freeMemoryMB } from './paths'
 import { checkRules } from './rules'
 import {
   findClientJar,
@@ -33,6 +33,8 @@ interface HealthArgs {
   instanceDir: string
   versionId: string
   javaPath?: string
+  /** 当前实例的内存上限（MB），用于内存检查 */
+  memoryMB?: number
 }
 
 interface RepairArgs extends HealthArgs {
@@ -222,78 +224,109 @@ interface ModInspection {
   disablePaths: string[]
 }
 
-function readModJar(filePath: string, fileName: string): Omit<ModJarInfo, 'fileName' | 'filePath' | 'enabled'> {
+/** 让出事件循环，避免逐个解压 Mod Jar 时阻塞主进程导致界面卡死 */
+const yieldTick = () => new Promise<void>((resolve) => setImmediate(resolve))
+
+/** 按大小与修改时间缓存 Jar 解析结果，未变化的文件不再重复解压 */
+const modJarCache = new Map<
+  string,
+  { size: number; mtimeMs: number; info: Omit<ModJarInfo, 'fileName' | 'filePath' | 'enabled'> }
+>()
+
+function parseModJar(buffer: Buffer): Omit<ModJarInfo, 'fileName' | 'filePath' | 'enabled'> {
   const result = {
     corrupt: false,
     known: false,
     displayName: '',
     loaders: new Set<string>(),
   }
-  try {
-    if (fs.statSync(filePath).size === 0) return { ...result, corrupt: true }
-    const zip = new AdmZip(filePath)
-    zip.getEntries()
-    const read = (entryName: string): string | null => {
-      const entry = zip.getEntry(entryName)
-      return entry ? entry.getData().toString('utf8') : null
-    }
-
-    const fabricText = read('fabric.mod.json')
-    if (fabricText !== null) {
-      result.known = true
-      result.loaders.add('fabric')
-      try {
-        const fabric = JSON.parse(fabricText.replace(/^\uFEFF/, ''))
-        result.displayName = String(fabric.name || fabric.id || '').trim()
-      } catch {
-        return { ...result, corrupt: true }
-      }
-    }
-
-    const quiltText = read('quilt.mod.json')
-    if (quiltText !== null) {
-      result.known = true
-      result.loaders.add('quilt')
-      try {
-        const quilt = JSON.parse(quiltText.replace(/^\uFEFF/, ''))
-        const loader = quilt.quilt_loader
-        result.displayName =
-          result.displayName || String(loader?.metadata?.name || loader?.id || '').trim()
-      } catch {
-        return { ...result, corrupt: true }
-      }
-    }
-
-    const neoToml = read('META-INF/neoforge.mods.toml')
-    const forgeToml = read('META-INF/mods.toml')
-    for (const [text, neoDescriptor] of [
-      [neoToml, true],
-      [forgeToml, false],
-    ] as const) {
-      if (text === null) continue
-      result.known = true
-      const explicitlyNeo = neoDescriptor || /modId\s*=\s*["']neoforge["']/i.test(text)
-      result.loaders.add(explicitlyNeo ? 'neoforge' : 'forge')
-      const name = text.match(/displayName\s*=\s*(?:"([^"]+)"|'([^']+)')/i)
-      result.displayName = result.displayName || String(name?.[1] || name?.[2] || '').trim()
-    }
-
-    const mcmodText = read('mcmod.info')
-    if (mcmodText !== null) {
-      result.known = true
-      result.loaders.add('forge')
-      try {
-        const mcmod = JSON.parse(mcmodText.replace(/^\uFEFF/, ''))
-        const first = Array.isArray(mcmod) ? mcmod[0] : mcmod.modList?.[0]
-        result.displayName = result.displayName || String(first?.name || first?.modid || '').trim()
-      } catch {
-        // 旧 Forge 的 mcmod.info 存在非标准 JSON；只标记为名称未知，不误判为损坏。
-      }
-    }
-    return result
-  } catch {
-    return { ...result, corrupt: true }
+  const zip = new AdmZip(buffer)
+  zip.getEntries()
+  const read = (entryName: string): string | null => {
+    const entry = zip.getEntry(entryName)
+    return entry ? entry.getData().toString('utf8') : null
   }
+
+  const fabricText = read('fabric.mod.json')
+  if (fabricText !== null) {
+    result.known = true
+    result.loaders.add('fabric')
+    try {
+      const fabric = JSON.parse(fabricText.replace(/^\uFEFF/, ''))
+      result.displayName = String(fabric.name || fabric.id || '').trim()
+    } catch {
+      return { ...result, corrupt: true }
+    }
+  }
+
+  const quiltText = read('quilt.mod.json')
+  if (quiltText !== null) {
+    result.known = true
+    result.loaders.add('quilt')
+    try {
+      const quilt = JSON.parse(quiltText.replace(/^\uFEFF/, ''))
+      const loader = quilt.quilt_loader
+      result.displayName =
+        result.displayName || String(loader?.metadata?.name || loader?.id || '').trim()
+    } catch {
+      return { ...result, corrupt: true }
+    }
+  }
+
+  const neoToml = read('META-INF/neoforge.mods.toml')
+  const forgeToml = read('META-INF/mods.toml')
+  for (const [text, neoDescriptor] of [
+    [neoToml, true],
+    [forgeToml, false],
+  ] as const) {
+    if (text === null) continue
+    result.known = true
+    const explicitlyNeo = neoDescriptor || /modId\s*=\s*["']neoforge["']/i.test(text)
+    result.loaders.add(explicitlyNeo ? 'neoforge' : 'forge')
+    const name = text.match(/displayName\s*=\s*(?:"([^"]+)"|'([^']+)')/i)
+    result.displayName = result.displayName || String(name?.[1] || name?.[2] || '').trim()
+  }
+
+  const mcmodText = read('mcmod.info')
+  if (mcmodText !== null) {
+    result.known = true
+    result.loaders.add('forge')
+    try {
+      const mcmod = JSON.parse(mcmodText.replace(/^\uFEFF/, ''))
+      const first = Array.isArray(mcmod) ? mcmod[0] : mcmod.modList?.[0]
+      result.displayName = result.displayName || String(first?.name || first?.modid || '').trim()
+    } catch {
+      // 旧 Forge 的 mcmod.info 存在非标准 JSON；只标记为名称未知，不误判为损坏。
+    }
+  }
+  return result
+}
+
+async function readModJar(
+  filePath: string,
+  fileName: string,
+): Promise<Omit<ModJarInfo, 'fileName' | 'filePath' | 'enabled'>> {
+  const empty = { corrupt: false, known: false, displayName: '', loaders: new Set<string>() }
+  let size = 0
+  let mtimeMs = 0
+  try {
+    const stat = await fs.promises.stat(filePath)
+    size = stat.size
+    mtimeMs = stat.mtimeMs
+  } catch {
+    return { ...empty, corrupt: true }
+  }
+  const cached = modJarCache.get(filePath)
+  if (cached && cached.size === size && cached.mtimeMs === mtimeMs) return cached.info
+
+  let info: Omit<ModJarInfo, 'fileName' | 'filePath' | 'enabled'>
+  try {
+    info = size === 0 ? { ...empty, corrupt: true } : parseModJar(await fs.promises.readFile(filePath))
+  } catch {
+    info = { ...empty, corrupt: true }
+  }
+  modJarCache.set(filePath, { size, mtimeMs, info })
+  return info
 }
 
 function loaderMatches(current: LoaderType, modLoaders: Set<string>): boolean {
@@ -308,7 +341,7 @@ function fileList(items: ModJarInfo[]): string {
   return `${names.join('、')}${items.length > names.length ? ` 等 ${items.length} 个文件` : ''}`
 }
 
-function inspectMods(instanceDir: string, currentLoader: LoaderType): ModInspection {
+async function inspectMods(instanceDir: string, currentLoader: LoaderType): Promise<ModInspection> {
   const dir = path.join(instanceDir, 'mods')
   if (!fs.existsSync(dir)) {
     return {
@@ -326,7 +359,7 @@ function inspectMods(instanceDir: string, currentLoader: LoaderType): ModInspect
 
   let entries: fs.Dirent[]
   try {
-    entries = fs.readdirSync(dir, { withFileTypes: true })
+    entries = await fs.promises.readdir(dir, { withFileTypes: true })
   } catch (err) {
     return {
       check: {
@@ -341,17 +374,19 @@ function inspectMods(instanceDir: string, currentLoader: LoaderType): ModInspect
     }
   }
 
-  const jars = entries
-    .filter((entry) => entry.isFile() && /\.jar(?:\.disabled)?$/i.test(entry.name))
-    .map((entry) => {
-      const filePath = path.join(dir, entry.name)
-      return {
-        fileName: entry.name,
-        filePath,
-        enabled: !/\.disabled$/i.test(entry.name),
-        ...readModJar(filePath, entry.name),
-      }
+  const jars: ModJarInfo[] = []
+  for (const entry of entries) {
+    if (!entry.isFile() || !/\.jar(?:\.disabled)?$/i.test(entry.name)) continue
+    const filePath = path.join(dir, entry.name)
+    jars.push({
+      fileName: entry.name,
+      filePath,
+      enabled: !/\.disabled$/i.test(entry.name),
+      ...(await readModJar(filePath, entry.name)),
     })
+    // 每个 Jar 后让出事件循环，检查大量 Mod 时界面仍可操作
+    await yieldTick()
+  }
 
   const enabledCorrupt = jars.filter((jar) => jar.enabled && jar.corrupt)
   const disabledCorrupt = jars.filter((jar) => !jar.enabled && jar.corrupt)
@@ -404,12 +439,78 @@ function inspectMods(instanceDir: string, currentLoader: LoaderType): ModInspect
   }
 }
 
-export async function checkHealth(args: {
-  rootDir: string
-  instanceDir: string
-  versionId: string
-  javaPath?: string
-}): Promise<HealthReport | null> {
+/** 内存检查：内存上限是否超过物理内存、当前可用内存是否够用 */
+function inspectMemory(requiredMB: number | undefined): HealthCheck {
+  const total = totalMemoryMB()
+  const free = freeMemoryMB()
+  const need = requiredMB && requiredMB > 0 ? requiredMB : 2048
+  if (need > total) {
+    return {
+      id: 'memory',
+      title: '内存',
+      status: 'error',
+      message: `内存上限 ${need} MB 超过物理内存 ${total} MB`,
+      detail: '请在设置中调小内存上限，否则游戏可能无法启动或立即崩溃。',
+      repairable: false,
+    }
+  }
+  if (need > free) {
+    return {
+      id: 'memory',
+      title: '内存',
+      status: 'warn',
+      message: `可用内存 ${free} MB，低于分配上限 ${need} MB`,
+      detail: `物理内存 ${total} MB，当前可用 ${free} MB。关闭其他占用内存的程序，或适当调小内存上限，可降低卡顿与崩溃风险。`,
+      repairable: false,
+    }
+  }
+  return {
+    id: 'memory',
+    title: '内存',
+    status: 'ok',
+    message: `分配 ${need} MB，可用 ${free} MB`,
+    detail: `物理内存 ${total} MB。`,
+    repairable: false,
+  }
+}
+
+/** 磁盘检查：实例所在分区剩余空间是否足够安装与备份 */
+async function inspectDisk(dir: string): Promise<HealthCheck> {
+  try {
+    const stat = await fs.promises.statfs(dir)
+    const freeBytes = Number(stat.bavail) * Number(stat.bsize)
+    const freeGB = freeBytes / 1024 / 1024 / 1024
+    if (freeGB < 1) {
+      return {
+        id: 'disk',
+        title: '磁盘空间',
+        status: 'warn',
+        message: `实例所在磁盘仅剩 ${freeGB.toFixed(1)} GB`,
+        detail: `目录：${dir}\n安装游戏版本、备份实例或下载资源可能因空间不足而失败，建议先清理磁盘。`,
+        repairable: false,
+      }
+    }
+    return {
+      id: 'disk',
+      title: '磁盘空间',
+      status: 'ok',
+      message: `剩余 ${freeGB.toFixed(1)} GB`,
+      detail: `目录：${dir}`,
+      repairable: false,
+    }
+  } catch (err) {
+    return {
+      id: 'disk',
+      title: '磁盘空间',
+      status: 'warn',
+      message: '无法读取磁盘剩余空间',
+      detail: errorMessage(err),
+      repairable: false,
+    }
+  }
+}
+
+export async function checkHealth(args: HealthArgs): Promise<HealthReport | null> {
   const versionId = args.versionId.trim()
   if (!versionId) return null
 
@@ -420,8 +521,10 @@ export async function checkHealth(args: {
 
   const java = await inspectJava(versionId, version, resolved?.json, args.javaPath)
   const versionCheck = inspectVersion(args.rootDir, versionId)
-  const mods = inspectMods(args.instanceDir, currentLoader).check
-  const checks = [java, versionCheck, mods]
+  const mods = (await inspectMods(args.instanceDir, currentLoader)).check
+  const memory = inspectMemory(args.memoryMB)
+  const disk = await inspectDisk(args.instanceDir)
+  const checks = [java, versionCheck, mods, memory, disk]
   return {
     versionId,
     time: Date.now(),
@@ -695,7 +798,7 @@ async function repairMods(args: RepairArgs): Promise<{ ok: boolean; message: str
   try {
     throwIfCancelled(signal)
     const currentLoader = scanVersions(rootDir).find((item) => item.id === versionId)?.loader || 'unknown'
-    const before = inspectMods(instanceDir, currentLoader)
+    const before = await inspectMods(instanceDir, currentLoader)
     if (!before.disablePaths.length) {
       const message = before.check.status === 'warn'
         ? '没有可安全自动禁用的 Mod；无法识别或重复名称项仍仅作为警告保留'
@@ -723,7 +826,7 @@ async function repairMods(args: RepairArgs): Promise<{ ok: boolean; message: str
     }
     throwIfCancelled(signal)
 
-    const after = inspectMods(instanceDir, currentLoader)
+    const after = await inspectMods(instanceDir, currentLoader)
     if (failures.length || after.check.status === 'error' || after.disablePaths.length) {
       throw new Error(
         `${failures.join('；')}${failures.length && after.disablePaths.length ? '；' : ''}` +

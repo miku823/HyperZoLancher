@@ -52,6 +52,10 @@ export interface VersionSettings {
   autoMemoryOptimize?: boolean
   /** 该版本独立的游戏目录，空字符串表示跟随全局 */
   gameDir?: string
+  /** 版本备注，显示在版本列表 */
+  note?: string
+  /** 版本图标（emoji），为空时使用默认图标 */
+  icon?: string
 }
 
 export interface LauncherConfig {
@@ -111,6 +115,10 @@ export interface LauncherConfig {
   javaDeepPaths: string[]
   /** 用户从列表移除的 Java 路径，自动检测时不再显示 */
   javaIgnoredPaths: string[]
+  /** 进入模组页时是否自动检测更新 */
+  autoCheckModUpdates: boolean
+  /** 版本列表的自定义排序，版本 ID 按数组顺序靠前 */
+  instanceOrder: string[]
 }
 
 export type ProxyMode = 'system' | 'custom' | 'off'
@@ -236,6 +244,8 @@ export interface ModFile {
   size: number
   enabled: boolean
   displayName: string
+  /** 文件名归一化后的同名判断键，用于匹配更新策略 */
+  key?: string
   loader?: string
   version?: string
   /** 存在该字段代表检测到可用更新 */
@@ -464,6 +474,12 @@ export type DownloadTaskKind =
   | 'repair'
   | 'sakura'
 
+/** 可重放的任务描述，用于重启后继续未完成的下载 */
+export interface DownloadTaskRestore {
+  kind: DownloadTaskKind
+  args: Record<string, unknown>
+}
+
 /** 主进程内保留下载任务；失败任务在本次启动器运行期间可重试 */
 export interface DownloadTask {
   id: string
@@ -475,6 +491,30 @@ export interface DownloadTask {
   updatedAt: number
   error?: string
   message?: string
+  /** 由上次运行恢复的记录 */
+  restored?: boolean
+  /** 有该字段时，重启后可通过「继续下载」重新执行 */
+  restore?: DownloadTaskRestore
+}
+
+/** Mod 更新策略：按 mods 文件名键记录，忽略单次版本或永久锁定 */
+export interface ModUpdatePolicy {
+  /** mods 文件名归一化后的键 */
+  key: string
+  fileName: string
+  mode: 'ignore' | 'lock'
+  /** 忽略时记录的候选版本，出现更新的版本会重新提示 */
+  versionId?: string
+  versionNumber?: string
+  /** 检测时识别到的 Modrinth 项目 ID */
+  projectId?: string
+  updatedAt: number
+}
+
+/** Mod 环境总览 */
+export interface ModEnvOverview {
+  duplicates: Array<{ name: string; files: string[] }>
+  missingDeps: Array<{ mod: string; requires: string[] }>
 }
 
 export interface InstanceBackup {
@@ -486,7 +526,7 @@ export interface InstanceBackup {
   time: number
 }
 
-export type HealthCheckId = 'java' | 'version' | 'mods'
+export type HealthCheckId = 'java' | 'version' | 'mods' | 'memory' | 'disk'
 export interface HealthCheck {
   id: HealthCheckId
   title: string

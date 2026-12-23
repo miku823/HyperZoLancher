@@ -21,6 +21,7 @@ export default function App() {
   const [bgUrl, setBgUrl] = useState('')
   const [dragging, setDragging] = useState(false)
   const [importingPack, setImportingPack] = useState(false)
+  const [importingMod, setImportingMod] = useState(false)
 
   // 拖入整合包：松开后自动识别文件并安装
   useEffect(() => {
@@ -48,8 +49,43 @@ export default function App() {
         state.toast('无法读取拖入文件的路径，请重新拖入', 'error')
         return
       }
+      // 拖入 .jar：直接安装到当前实例的 mods 目录
+      if (/\.jar$/i.test(filePath)) {
+        if (!state.config.selectedVersion) {
+          state.toast('请先在版本管理中选择一个游戏版本，再安装模组', 'error')
+          return
+        }
+        setImportingMod(true)
+        try {
+          const versionId = state.config.selectedVersion
+          let res = await window.api.mods.importFile(
+            filePath,
+            state.config.gameDir || undefined,
+            versionId,
+            false,
+          )
+          if (!res.ok && res.conflicts?.length) {
+            if (!window.confirm(`${res.message}\n是否删除旧版本文件并替换为拖入的版本？`)) {
+              state.toast('已取消安装模组', 'info')
+              return
+            }
+            res = await window.api.mods.importFile(
+              filePath,
+              state.config.gameDir || undefined,
+              versionId,
+              true,
+            )
+          }
+          state.toast(res.message, res.ok ? 'success' : 'error')
+        } catch (err) {
+          state.toast(`安装模组失败：${(err as Error).message}`, 'error')
+        } finally {
+          setImportingMod(false)
+        }
+        return
+      }
       if (!/\.(mrpack|zip)$/i.test(filePath)) {
-        state.toast('仅支持拖入 .mrpack 或 .zip 整合包', 'error')
+        state.toast('仅支持拖入 .jar 模组或 .mrpack / .zip 整合包', 'error')
         return
       }
       setImportingPack(true)
@@ -189,20 +225,20 @@ export default function App() {
           {page === 'logs' && <Logs />}
         </main>
       </div>
-      {dragging && !importingPack && (
+      {dragging && !importingPack && !importingMod && (
         <div className="drop-overlay">
           <div className="drop-box">
             <Icon name="cube" size={30} />
-            <div className="drop-title">松开以导入整合包</div>
-            <div className="drop-desc">支持 .mrpack 与 .zip，会自动识别并安装</div>
+            <div className="drop-title">松开以导入整合包或安装模组</div>
+            <div className="drop-desc">支持 .jar 模组与 .mrpack / .zip 整合包，会自动识别并安装</div>
           </div>
         </div>
       )}
-      {importingPack && (
+      {(importingPack || importingMod) && (
         <div className="drop-overlay busy">
           <div className="drop-box">
             <Icon name="refresh" size={26} className="spin" />
-            <div className="drop-title">正在导入整合包…</div>
+            <div className="drop-title">{importingMod ? '正在安装模组…' : '正在导入整合包…'}</div>
             <div className="drop-desc">可在左下角的下载任务中心查看进度</div>
           </div>
         </div>

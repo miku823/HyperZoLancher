@@ -189,7 +189,13 @@ export function DownloadCenter() {
                         <span className="grow dc-title" title={task.title}>
                           {task.title}
                         </span>
-                        <span className={`dc-status ${task.status}`}>{STATUS[task.status]}</span>
+                        <span className={`dc-status ${task.status}`}>
+                          {failedTask && task.restored
+                            ? task.restore
+                              ? '待续传'
+                              : '已中断'
+                            : STATUS[task.status]}
+                        </span>
                       </div>
                       <div className="progress" style={{ marginTop: 7, height: 6 }}>
                         <div
@@ -238,15 +244,21 @@ export function DownloadCenter() {
                             取消
                           </button>
                         )}
-                        {(failedTask || task.status === 'cancelled') && (
-                          <button
-                            className="dc-action"
-                            disabled={busy === task.id}
-                            onClick={() => void retry(task)}
-                          >
-                            重试
-                          </button>
-                        )}
+                        {(failedTask || task.status === 'cancelled') &&
+                          (!task.restored || task.restore) && (
+                            <button
+                              className="dc-action"
+                              disabled={busy === task.id}
+                              title={
+                                task.restored
+                                  ? '从已下载的分片继续，无需从头下载'
+                                  : undefined
+                              }
+                              onClick={() => void retry(task)}
+                            >
+                              {task.restored ? '继续下载' : '重试'}
+                            </button>
+                          )}
                       </div>
                     </div>
                   )

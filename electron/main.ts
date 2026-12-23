@@ -31,13 +31,16 @@ import {
   cancelAllDownloadTasks,
   cancelDownloadTask,
   clearFinishedDownloadTasks,
+  flushDownloadTaskHistory,
   listDownloadTasks,
+  loadPersistedDownloadTasks,
   pauseAllDownloadTasks,
   pauseDownloadTask,
   resumeAllDownloadTasks,
   resumeDownloadTask,
   retryDownloadTask,
   runDownloadTask,
+  setDownloadTaskRestorer,
   setDownloadTaskSink,
   type DownloadTaskResult,
 } from './core/downloadTasks'
@@ -52,7 +55,25 @@ import {
 import { checkHealth, repairHealth } from './core/health'
 import { applyPortableUpdate, checkLauncherUpdate, downloadUpdate } from './core/update'
 import type { Account, ResourceSource, ResourceType } from '../src/shared/types'
-import { scanMods, toggleMod, deleteMod, checkModUpdates, updateMod, findSameModFiles } from './core/mods'
+import {
+  scanMods,
+  toggleMod,
+  deleteMod,
+  checkModUpdates,
+  updateMod,
+  findSameModFiles,
+  modsEnvironment,
+  enterSafeMode,
+  exitSafeMode,
+  importModFile,
+  modListText,
+} from './core/mods'
+import {
+  clearAllModUpdatePolicies,
+  clearModUpdatePolicy,
+  listModUpdatePolicies,
+  setModUpdatePolicy,
+} from './core/modUpdatePolicy'
 import { downloadJavaRuntime } from './core/javaDownload'
 import { listSaves, backupSave, listBackups, restoreBackup, deleteBackup, backupRoot } from './core/saves'
 import { diagnose, exportBundle } from './core/crash'
@@ -136,6 +157,184 @@ function sendProgress(p: DownloadProgress) {
 function sendLaunchProgress(p: LaunchProgress) {
   mainWindow?.webContents.send('launcher:launchProgress', p)
 }
+
+/** 取消引起的失败统一返回「已取消下载」，供模块级任务复用 */
+function cancelResult(err: unknown): DownloadTaskResult | null {
+  if (!isCancelled(err)) return null
+  log('info', '用户已取消下载')
+  sendProgress({ stage: 'cancelled', message: '已取消下载', current: 1, total: 1 })
+  return { ok: false, cancelled: true, message: '已取消下载' }
+}
+
+/** 资源安装任务：IPC 与重启后续传共用同一套流程 */
+async function installResourceTask(
+  args: ResourceInstallArgs,
+  signal: AbortSignal,
+): Promise<DownloadTaskResult> {
+  const downloaded: string[] = []
+  let existingFiles = new Set<string>()
+  const ordered =
+    args.type === 'mod' && args.dependencies?.length ? [...args.dependencies, args] : [args]
+  try {
+    const cfg = loadConfig()
+    if (args.type === 'modpack') {
+      const cache = ensureDir(path.join(APP_DIR, 'cache', 'modpacks'))
+      const dl =
+        args.source === 'curseforge'
+          ? await cfDownloadResource({
+              projectId: args.projectId,
+              versionId: args.versionId,
+              type: 'modpack',
+              destDir: cache,
+              gameVersion: args.gameVersion,
+              onProgress: sendProgress,
+              signal,
+            })
+          : await downloadResourceFile({
+              projectId: args.projectId,
+              versionId: args.versionId,
+              type: 'modpack',
+              destDir: cache,
+              gameVersion: args.gameVersion,
+              onProgress: sendProgress,
+              signal,
+            })
+      const result = await importModpack({
+        filePath: dl.filePath,
+        gameDir: cfg.gameDir,
+        fallbackVersionId: cfg.selectedVersion,
+        javaPath: cfg.javaPath || undefined,
+        source: cfg.downloadSource,
+        onProgress: sendProgress,
+        signal,
+      })
+      if (result.ok && result.versionId) saveConfig({ selectedVersion: result.versionId })
+      return { ok: result.ok, message: result.message, id: result.versionId }
+    }
+
+    const destDir = resourcesTargetDir(args.type, args.targetVersionId)
+    existingFiles = new Set(fs.readdirSync(destDir))
+    let rootFile = ''
+    for (const item of ordered) {
+      const common = {
+        projectId: item.projectId,
+        versionId: item.versionId,
+        type: item.type,
+        destDir,
+        gameVersion: item.gameVersion || args.gameVersion,
+        loader: item.loader || args.loader,
+        onProgress: sendProgress,
+        signal,
+      }
+      const { filePath } =
+        item.source === 'curseforge'
+          ? await cfDownloadResource(common)
+          : await downloadResourceFile(common)
+      downloaded.push(filePath)
+      if (item === args) rootFile = filePath
+    }
+    for (const file of downloaded) {
+      // 用户明确安装启用版本后，移除同名禁用副本，避免实例中出现重复条目
+      fs.rmSync(`${file}.disabled`, { force: true })
+    }
+    // 用户选择用新版本替换时，删除同名模组的其他版本，避免重复加载
+    if (args.type === 'mod' && args.replace) {
+      for (const file of downloaded) {
+        for (const name of findSameModFiles(destDir, path.basename(file))) {
+          fs.rmSync(path.join(destDir, name), { force: true })
+        }
+      }
+    }
+    const message =
+      ordered.length > 1
+        ? `已安装主 Mod 与 ${ordered.length - 1} 个必需前置到 ${destDir}`
+        : `已下载到 ${destDir}：${path.basename(rootFile)}`
+    return { ok: true, message, id: path.basename(rootFile) }
+  } catch (err) {
+    if (ordered.length > 1) {
+      for (const file of downloaded) {
+        if (!existingFiles.has(path.basename(file))) fs.rmSync(file, { force: true })
+      }
+    }
+    const cancelled = cancelResult(err)
+    if (cancelled) return cancelled
+    log('error', `资源下载失败：${(err as Error).message}`)
+    return { ok: false, message: `下载失败：${(err as Error).message}` }
+  }
+}
+
+/** Mod 更新任务：IPC 与重启后续传共用 */
+async function updateModTask(
+  filePath: string,
+  update: ModUpdate,
+  signal: AbortSignal,
+): Promise<DownloadTaskResult> {
+  const result = await updateMod(filePath, update, sendProgress, signal)
+  return {
+    ok: result === 'ok',
+    cancelled: result === 'cancelled',
+    message:
+      result === 'ok'
+        ? `已更新 ${update.fileName}`
+        : result === 'cancelled'
+          ? '已取消下载'
+          : 'Mod 更新失败',
+  }
+}
+
+/** Java 运行时下载任务：IPC 与重启后续传共用 */
+async function downloadJavaTask(major: number, signal: AbortSignal): Promise<DownloadTaskResult> {
+  try {
+    return await downloadJavaRuntime(major, sendProgress, signal)
+  } catch (err) {
+    const cancelled = cancelResult(err)
+    if (cancelled) return cancelled
+    return { ok: false, message: `Java 下载失败：${(err as Error).message}` }
+  }
+}
+
+/** 启动器更新下载任务：IPC 与重启后续传共用 */
+async function installLauncherUpdateTask(
+  assetUrl: string,
+  assetName: string | undefined,
+  signal: AbortSignal,
+): Promise<DownloadTaskResult> {
+  try {
+    const dest = await downloadUpdate(assetUrl, assetName, sendProgress, signal)
+    applyPortableUpdate(dest)
+    // 先让界面收到「正在重启」的提示，再退出以完成替换
+    setTimeout(() => app.quit(), 800)
+    return { ok: true, message: '更新已下载，启动器即将重启完成安装' }
+  } catch (err) {
+    const cancelled = cancelResult(err)
+    if (cancelled) return cancelled
+    log('error', `启动器更新失败：${(err as Error).message}`)
+    return { ok: false, message: `更新失败：${(err as Error).message}` }
+  }
+}
+
+// 重启后可通过任务记录重放未完成的下载；版本安装与整合包导入另行重新发起
+setDownloadTaskRestorer(async (task, signal) => {
+  const restore = task.restore
+  if (!restore) return { ok: false, message: '该任务无法继续，请重新发起' }
+  const args = restore.args as Record<string, unknown>
+  switch (restore.kind) {
+    case 'resource':
+      return installResourceTask(args.args as ResourceInstallArgs, signal)
+    case 'mod-update':
+      return updateModTask(args.filePath as string, args.update as ModUpdate, signal)
+    case 'java':
+      return downloadJavaTask(args.major as number, signal)
+    case 'launcher-update':
+      return installLauncherUpdateTask(
+        args.assetUrl as string,
+        args.assetName as string | undefined,
+        signal,
+      )
+    default:
+      return { ok: false, message: '该任务无法继续，请重新发起' }
+  }
+})
 
 /** 主动回收主进程与渲染进程的 V8 内存 */
 function collectGarbage() {
@@ -306,6 +505,7 @@ function healthArgs(versionId: string) {
     instanceDir: effectiveGameDirFor(versionId),
     versionId,
     javaPath: effective.javaPath || undefined,
+    memoryMB: effective.memoryMB,
   }
 }
 
@@ -770,97 +970,14 @@ function registerIpc() {
     })
   })
 
-  ipcMain.handle('resources:install', async (_e, args: ResourceInstallArgs) => {    const kind = args.type === 'modpack' ? 'modpack' : 'resource'
-    return runDownloadTask(kind, `下载 ${args.title || args.projectId}`, async (signal) => {
-      const downloaded: string[] = []
-      let existingFiles = new Set<string>()
-      const ordered = args.type === 'mod' && args.dependencies?.length
-        ? [...args.dependencies, args]
-        : [args]
-      try {
-        const cfg = loadConfig()
-        if (args.type === 'modpack') {
-          const cache = ensureDir(path.join(APP_DIR, 'cache', 'modpacks'))
-          const dl = args.source === 'curseforge'
-            ? await cfDownloadResource({
-                projectId: args.projectId,
-                versionId: args.versionId,
-                type: 'modpack',
-                destDir: cache,
-                gameVersion: args.gameVersion,
-                onProgress: sendProgress,
-                signal,
-              })
-            : await downloadResourceFile({
-                projectId: args.projectId,
-                versionId: args.versionId,
-                type: 'modpack',
-                destDir: cache,
-                gameVersion: args.gameVersion,
-                onProgress: sendProgress,
-                signal,
-              })
-          const result = await importModpack({
-            filePath: dl.filePath,
-            gameDir: cfg.gameDir,
-            fallbackVersionId: cfg.selectedVersion,
-            javaPath: cfg.javaPath || undefined,
-            source: cfg.downloadSource,
-            onProgress: sendProgress,
-            signal,
-          })
-          if (result.ok && result.versionId) saveConfig({ selectedVersion: result.versionId })
-          return { ok: result.ok, message: result.message, id: result.versionId }
-        }
-
-        const destDir = resourcesTargetDir(args.type, args.targetVersionId)
-        existingFiles = new Set(fs.readdirSync(destDir))
-        let rootFile = ''
-        for (const item of ordered) {
-          const common = {
-            projectId: item.projectId,
-            versionId: item.versionId,
-            type: item.type,
-            destDir,
-            gameVersion: item.gameVersion || args.gameVersion,
-            loader: item.loader || args.loader,
-            onProgress: sendProgress,
-            signal,
-          }
-          const { filePath } = item.source === 'curseforge'
-            ? await cfDownloadResource(common)
-            : await downloadResourceFile(common)
-          downloaded.push(filePath)
-          if (item === args) rootFile = filePath
-        }
-        for (const file of downloaded) {
-          // 用户明确安装启用版本后，移除同名禁用副本，避免实例中出现重复条目
-          fs.rmSync(`${file}.disabled`, { force: true })
-        }
-        // 用户选择用新版本替换时，删除同名模组的其他版本，避免重复加载
-        if (args.type === 'mod' && args.replace) {
-          for (const file of downloaded) {
-            for (const name of findSameModFiles(destDir, path.basename(file))) {
-              fs.rmSync(path.join(destDir, name), { force: true })
-            }
-          }
-        }
-        const message = ordered.length > 1
-          ? `已安装主 Mod 与 ${ordered.length - 1} 个必需前置到 ${destDir}`
-          : `已下载到 ${destDir}：${path.basename(rootFile)}`
-        return { ok: true, message, id: path.basename(rootFile) }
-      } catch (err) {
-        if (ordered.length > 1) {
-          for (const file of downloaded) {
-            if (!existingFiles.has(path.basename(file))) fs.rmSync(file, { force: true })
-          }
-        }
-        const cancelled = cancelledResult(err)
-        if (cancelled) return cancelled
-        log('error', `资源下载失败：${(err as Error).message}`)
-        return { ok: false, message: `下载失败：${(err as Error).message}` }
-      }
-    })
+  ipcMain.handle('resources:install', async (_e, args: ResourceInstallArgs) => {
+    const kind = args.type === 'modpack' ? 'modpack' : 'resource'
+    return runDownloadTask(
+      kind,
+      `下载 ${args.title || args.projectId}`,
+      (signal) => installResourceTask(args, signal),
+      kind === 'resource' ? { kind: 'resource', args: { args } } : undefined,
+    )
   })
 
   async function runModpackImport(
@@ -1007,6 +1124,8 @@ function registerIpc() {
       sendLaunchProgress({ stage: 'error', message: result.message, percent: 100 })
       return result
     }
+    // 体检通过时也把结果返回，供主页展示最近一次的检查结论
+    if (health) result.health = health
     lastLaunchVersion = cfg.selectedVersion
 
     if (effective.keepLauncherOpen) {
@@ -1081,9 +1200,9 @@ function registerIpc() {
   })
   ipcMain.handle('sakura:stop', (_e, id: number) => stopSakuraTunnel(id))
 
-  ipcMain.handle('mods:list', (_e, gameDir: string | undefined, versionId?: string) => {
+  ipcMain.handle('mods:list', async (_e, gameDir: string | undefined, versionId?: string) => {
     const root = gameDirOf(gameDir)
-    return scanMods(root, versionId, versionOwnDir(root, versionId))
+    return await scanMods(root, versionId, versionOwnDir(root, versionId))
   })
   ipcMain.handle('mods:toggle', (_e, filePath: string, enable: boolean) => toggleMod(undefined, filePath, enable))
   ipcMain.handle('mods:remove', (_e, filePath: string) => deleteMod(filePath))
@@ -1098,22 +1217,68 @@ function registerIpc() {
   })
   ipcMain.handle('mods:checkUpdates', async (_e, gameDir: string | undefined, versionId?: string) => {
     const root = gameDirOf(gameDir)
-    const list = scanMods(root, versionId, versionOwnDir(root, versionId))
+    const list = await scanMods(root, versionId, versionOwnDir(root, versionId))
     return checkModUpdates(list)
   })
   ipcMain.handle('mods:update', async (_e, filePath: string, update: ModUpdate) => {
-    return runDownloadTask('mod-update', `更新 Mod ${update.fileName}`, async (signal) => {
-      const result = await updateMod(filePath, update, sendProgress, signal)
-      return {
-        ok: result === 'ok',
-        cancelled: result === 'cancelled',
-        message: result === 'ok' ? `已更新 ${update.fileName}` : result === 'cancelled' ? '已取消下载' : 'Mod 更新失败',
-      }
-    })
+    return runDownloadTask(
+      'mod-update',
+      `更新 Mod ${update.fileName}`,
+      (signal) => updateModTask(filePath, update, signal),
+      { kind: 'mod-update', args: { filePath, update } },
+    )
   })
   ipcMain.handle('mods:openDir', async () => {
     const dir = resourcesTargetDir('mod')
     await shell.openPath(dir)
+  })
+  /** Mod 环境总览：同名重复与缺失前置 */
+  ipcMain.handle('mods:environment', async (_e, gameDir: string | undefined, versionId?: string) => {
+    const root = gameDirOf(gameDir)
+    const list = await scanMods(root, versionId, versionOwnDir(root, versionId))
+    return modsEnvironment(list)
+  })
+  ipcMain.handle('mods:updatePolicies', () => listModUpdatePolicies())
+  ipcMain.handle('mods:setUpdatePolicy', (_e, policy: Parameters<typeof setModUpdatePolicy>[0]) =>
+    setModUpdatePolicy(policy),
+  )
+  ipcMain.handle('mods:clearUpdatePolicy', (_e, key: string) => clearModUpdatePolicy(key))
+  ipcMain.handle('mods:clearAllUpdatePolicies', () => clearAllModUpdatePolicies())
+  /** 安全模式：临时禁用全部 Mod，游戏退出后自动恢复 */
+  ipcMain.handle('mods:enterSafeMode', async (_e, gameDir: string | undefined, versionId?: string) => {
+    const root = gameDirOf(gameDir)
+    const dir = resourcesTargetDir('mod', versionId)
+    const count = enterSafeMode(dir)
+    log('warn', `安全模式：已在 ${dir} 禁用 ${count} 个模组（${root}）`)
+    return count
+  })
+  ipcMain.handle('mods:exitSafeMode', () => exitSafeMode())
+  /** 拖入的 .jar 安装到当前实例 */
+  ipcMain.handle(
+    'mods:importFile',
+    async (
+      _e,
+      filePath: string,
+      _gameDir: string | undefined,
+      versionId: string | undefined,
+      replace: boolean,
+    ) => importModFile(filePath, resourcesTargetDir('mod', versionId), replace),
+  )
+  /** 导出 Mod 列表为文本文件 */
+  ipcMain.handle('mods:exportList', async (_e, gameDir: string | undefined, versionId?: string) => {
+    const root = gameDirOf(gameDir)
+    const list = await scanMods(root, versionId, versionOwnDir(root, versionId))
+    const options = {
+      title: '导出 Mod 列表',
+      defaultPath: path.join(app.getPath('documents'), `mods-${versionId || 'list'}.txt`),
+      filters: [{ name: '文本文件', extensions: ['txt'] }],
+    }
+    const target = mainWindow
+      ? await dialog.showSaveDialog(mainWindow, options)
+      : await dialog.showSaveDialog(options)
+    if (target.canceled || !target.filePath) return ''
+    fs.writeFileSync(target.filePath, modListText(list, versionId || ''), 'utf8')
+    return target.filePath
   })
 
   ipcMain.handle('system:optimizeMemory', async (): Promise<MemoryOptimizeResult> => {
@@ -1155,20 +1320,12 @@ function registerIpc() {
 
   /** 下载并安装启动器更新：便携版由脚本在退出后替换 exe 并重启 */
   ipcMain.handle('launcher:installUpdate', async (_e, assetUrl: string, assetName?: string) => {
-    return runDownloadTask('launcher-update', `更新启动器 ${assetName || ''}`.trim(), async (signal) => {
-    try {
-      const dest = await downloadUpdate(assetUrl, assetName, sendProgress, signal)
-      applyPortableUpdate(dest)
-      // 先让界面收到「正在重启」的提示，再退出以完成替换
-      setTimeout(() => app.quit(), 800)
-      return { ok: true, message: '更新已下载，启动器即将重启完成安装' }
-    } catch (err) {
-      const cancelled = cancelledResult(err)
-      if (cancelled) return cancelled
-      log('error', `启动器更新失败：${(err as Error).message}`)
-      return { ok: false, message: `更新失败：${(err as Error).message}` }
-    }
-    })
+    return runDownloadTask(
+      'launcher-update',
+      `更新启动器 ${assetName || ''}`.trim(),
+      (signal) => installLauncherUpdateTask(assetUrl, assetName, signal),
+      { kind: 'launcher-update', args: { assetUrl, assetName } },
+    )
   })
 
   ipcMain.handle('appearance:pickBackground', async () => {
@@ -1352,13 +1509,12 @@ function registerIpc() {
 
   // ---- Java 运行时下载 ----
   ipcMain.handle('java:download', async (_e, major: number) => {
-    return runDownloadTask('java', `下载 Java ${major}`, async (signal) => {
-      try {
-        return await downloadJavaRuntime(major, sendProgress, signal)
-      } catch (err) {
-        return { ok: false, message: `Java 下载失败：${(err as Error).message}` }
-      }
-    })
+    return runDownloadTask(
+      'java',
+      `下载 Java ${major}`,
+      (signal) => downloadJavaTask(major, signal),
+      { kind: 'java', args: { major } },
+    )
   })
 
   // ---- 下载源测速 ----
@@ -1516,8 +1672,19 @@ setLogSink((level, text) => {
 setDownloadTaskSink((tasks) => {
   mainWindow?.webContents.send('download:tasks', tasks)
 })
+// 启动时恢复上次的任务记录：未完成的任务会标记为失败并提示重新发起
+loadPersistedDownloadTasks()
+
+app.on('before-quit', () => {
+  flushDownloadTaskHistory()
+  // 退出前恢复安全模式禁用的模组，避免下次启动缺少 Mod
+  exitSafeMode()
+})
 
 setGameExitHandler((code) => {
+  // 安全模式只在本次运行生效，游戏退出后自动恢复全部 Mod
+  const restored = exitSafeMode()
+  if (restored > 0) log('info', `安全模式结束，已恢复 ${restored} 个模组`)
   lastExitCode = code
   if (manualKill) {
     manualKill = false

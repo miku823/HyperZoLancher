@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Icon } from '../components/icons'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL, TYPE_LABEL } from '../utils/format'
-import type { LauncherUpdate } from '../shared/types'
+import type { LauncherUpdate, ModUpdatePolicy } from '../shared/types'
 
 const COLORS = ['#0a84ff', '#0078d4', '#7c4dff', '#00a86b', '#ff6b35', '#e91e63', '#0fb5ba', '#5c6bc0']
 
@@ -10,6 +10,48 @@ const THEME_MODES: Array<{ key: 'light' | 'dark' | 'system'; label: string }> = 
   { key: 'light', label: '浅色' },
   { key: 'dark', label: '深色' },
   { key: 'system', label: '跟随系统' },
+]
+
+/** JVM 参数模板：只写 GC 与堆相关参数，内存由启动器按上限单独传入 */
+const JVM_TEMPLATES: Array<{ key: string; label: string; args: string; hint: string }> = [
+  { key: 'default', label: '默认', args: '', hint: '不附加任何参数，使用 JVM 默认垃圾回收器' },
+  {
+    key: 'g1',
+    label: 'G1',
+    args: '-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200',
+    hint: '适合大多数版本，兼顾吞吐与停顿',
+  },
+  {
+    key: 'zgc',
+    label: 'ZGC',
+    args: '-XX:+UseZGC -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC',
+    hint: '低延迟回收器，需要 Java 17 及以上',
+  },
+  {
+    key: 'aikar',
+    label: 'Aikar',
+    args: [
+      '-XX:+UseG1GC',
+      '-XX:+ParallelRefProcEnabled',
+      '-XX:MaxGCPauseMillis=200',
+      '-XX:+UnlockExperimentalVMOptions',
+      '-XX:+DisableExplicitGC',
+      '-XX:+AlwaysPreTouch',
+      '-XX:G1NewSizePercent=30',
+      '-XX:G1MaxNewSizePercent=40',
+      '-XX:G1HeapRegionSize=8M',
+      '-XX:G1ReservePercent=20',
+      '-XX:G1HeapWastePercent=5',
+      '-XX:G1MixedGCCountTarget=4',
+      '-XX:InitiatingHeapOccupancyPercent=15',
+      '-XX:G1MixedGCLiveThresholdPercent=90',
+      '-XX:G1RSetUpdatingPauseTimePercent=5',
+      '-XX:SurvivorRatio=32',
+      '-XX:+PerfDisableSharedMem',
+      '-XX:MaxTenuringThreshold=1',
+    ].join(' '),
+    hint: '社区常用的 G1 调优参数，适合大型整合包',
+  },
 ]
 
 /** 从 java.exe 路径中取出 JDK 目录名，便于区分多个同版本 Java */
@@ -81,6 +123,34 @@ export function Settings() {
   const [proxyDraft, setProxyDraft] = useState(config.proxyUrl)
   const [sourceTesting, setSourceTesting] = useState(false)
   const [javaDownloading, setJavaDownloading] = useState(false)
+  /** Mod 更新策略：忽略此版本 / 锁定更新的记录 */
+  const [policies, setPolicies] = useState<ModUpdatePolicy[]>([])
+
+  useEffect(() => {
+    void window.api.mods
+      .updatePolicies()
+      .then(setPolicies)
+      .catch(() => setPolicies([]))
+  }, [])
+
+  async function clearPolicy(key: string) {
+    try {
+      setPolicies(await window.api.mods.clearUpdatePolicy(key))
+      toast('已解除该模组的更新策略', 'success')
+    } catch (err) {
+      toast(`解除失败：${(err as Error).message}`, 'error')
+    }
+  }
+
+  async function clearAllPolicies() {
+    if (!window.confirm(`确定解除全部 ${policies.length} 条更新策略吗？解除后会重新参与更新检测。`)) return
+    try {
+      setPolicies(await window.api.mods.clearAllUpdatePolicies())
+      toast('已解除全部更新策略', 'success')
+    } catch (err) {
+      toast(`解除失败：${(err as Error).message}`, 'error')
+    }
+  }
 
   // 启动器更新
   const [updateChecking, setUpdateChecking] = useState(false)
@@ -133,6 +203,12 @@ export function Settings() {
   const maxMem = useMemo(() => {
     const total = system?.totalMemoryMB ?? 8192
     return Math.max(1024, Math.floor((total - 1024) / 256) * 256)
+  }, [system])
+
+  /** 推荐内存：物理内存的一半，限制在 2048–8192 MB 并按 256 MB 对齐 */
+  const recommendedMem = useMemo(() => {
+    const total = system?.totalMemoryMB ?? 8192
+    return Math.min(8192, Math.max(2048, Math.round((total * 0.5) / 256) * 256))
   }, [system])
 
   const activeVersion = versions.find((v) => v.id === config.selectedVersion)
@@ -624,6 +700,21 @@ export function Settings() {
                 {config.memoryMB} MB
               </span>
             </Field>
+            <Field label="内存推荐">
+              <button
+                className="btn sm"
+                disabled={config.memoryMB === recommendedMem}
+                onClick={() => saveConfig({ memoryMB: recommendedMem, autoMemory: false })}
+                title="按物理内存的一半分配，过高的内存反而会增加 GC 停顿"
+              >
+                <Icon name="memory" size={13} />
+                使用推荐 {recommendedMem} MB
+              </button>
+              <span className="field-desc" style={{ maxWidth: 320, marginTop: 0 }}>
+                物理内存 {Math.round((system?.totalMemoryMB ?? 0) / 1024)} GB，当前可用{' '}
+                {((system?.freeMemoryMB ?? 0) / 1024).toFixed(1)} GB；大型整合包建议 6144–8192 MB。
+              </span>
+            </Field>
             <Field label="启动游戏时进行内存优化">
               <Switch
                 on={config.autoMemoryOptimize}
@@ -751,15 +842,89 @@ export function Settings() {
               </span>
             </Field>
             <Field label="JVM 参数">
-              <textarea
-                className="input"
-                style={{ height: 60, padding: '8px 11px', resize: 'vertical', lineHeight: 1.6 }}
-                value={jvmDraft}
-                placeholder="-XX:+UseG1GC 等，用空格分隔"
-                onChange={(e) => setJvmDraft(e.target.value)}
-                onBlur={() => saveConfig({ jvmArgs: jvmDraft.trim() })}
+              <div style={{ display: 'grid', gap: 6, width: '100%' }}>
+                <div className="row" style={{ gap: 6 }}>
+                  <span className="muted" style={{ fontSize: 11 }}>
+                    模板
+                  </span>
+                  {JVM_TEMPLATES.map((tpl) => (
+                    <button
+                      key={tpl.key}
+                      className={`btn sm${jvmDraft.trim() === tpl.args ? ' primary' : ''}`}
+                      title={tpl.hint}
+                      onClick={() => {
+                        setJvmDraft(tpl.args)
+                        void saveConfig({ jvmArgs: tpl.args })
+                      }}
+                    >
+                      {tpl.label}
+                    </button>
+                  ))}
+                </div>
+                <textarea
+                  className="input"
+                  style={{ height: 60, padding: '8px 11px', resize: 'vertical', lineHeight: 1.6 }}
+                  value={jvmDraft}
+                  placeholder="-XX:+UseG1GC 等，用空格分隔"
+                  onChange={(e) => setJvmDraft(e.target.value)}
+                  onBlur={() => saveConfig({ jvmArgs: jvmDraft.trim() })}
+                />
+              </div>
+            </Field>
+          </Section>
+
+          <Section title="模组" icon="puzzle">
+            <Field label="进入模组页时自动检测更新">
+              <Switch
+                on={config.autoCheckModUpdates}
+                onChange={(v) => saveConfig({ autoCheckModUpdates: v })}
               />
             </Field>
+            <div className="field-desc">
+              开启后，进入「模组管理」会自动联网检测可更新的模组；同一实例 10 分钟内且 Mod
+              文件未变化时直接复用上次结果，点击「检测更新」可强制刷新。关闭后只能手动检测。
+            </div>
+          </Section>
+
+          <Section title="Mod 更新策略" icon="shield" hint={policies.length ? `${policies.length} 条` : ''}>
+            <div className="field-desc">
+              被「忽略此版本」或「锁定」的模组不会出现在模组页的可更新列表中。这里可以集中查看记录并解除。
+            </div>
+            {policies.length === 0 ? (
+              <div className="field-desc">当前没有生效的更新策略，全部模组都会参与更新检测。</div>
+            ) : (
+              <div style={{ display: 'grid', gap: 6, width: '100%' }}>
+                {policies.map((policy) => (
+                  <div key={policy.key} className="row" style={{ gap: 8 }}>
+                    <span className={`tag${policy.mode === 'lock' ? ' primary' : ''}`}>
+                      {policy.mode === 'lock' ? '锁定' : '忽略'}
+                    </span>
+                    <span
+                      className="grow"
+                      title={policy.fileName}
+                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                    >
+                      {policy.fileName}
+                    </span>
+                    {policy.versionNumber && (
+                      <span className="muted" style={{ fontSize: 11 }}>
+                        {policy.versionNumber}
+                      </span>
+                    )}
+                    <button className="btn sm" onClick={() => void clearPolicy(policy.key)}>
+                      解除
+                    </button>
+                  </div>
+                ))}
+                <button
+                  className="btn sm danger"
+                  style={{ alignSelf: 'flex-start' }}
+                  onClick={() => void clearAllPolicies()}
+                >
+                  全部解除
+                </button>
+              </div>
+            )}
           </Section>
 
           <Section title="启动器信息与更新" icon="refresh">

@@ -67,6 +67,36 @@ export function Versions() {
   const [installOpen, setInstallOpen] = useState(false)
   const [removing, setRemoving] = useState('')
   const [settingVersion, setSettingVersion] = useState<LocalVersion | null>(null)
+  /** 正在拖拽的版本，用于调整实例顺序 */
+  const [dragId, setDragId] = useState('')
+
+  const instanceOrder = config.instanceOrder
+  /** 置顶的版本按置顶顺序排在前面，其余保持目录扫描顺序 */
+  const sortedVersions = useMemo(() => {
+    const order = new Map((instanceOrder || []).map((id, index) => [id, index]))
+    const rank = (id: string) => (order.has(id) ? order.get(id)! : Number.MAX_SAFE_INTEGER)
+    return [...versions].sort((a, b) => rank(a.id) - rank(b.id))
+  }, [versions, instanceOrder])
+
+  /** 置顶 / 取消置顶：新置顶的排在最前 */
+  async function togglePin(id: string) {
+    const order = instanceOrder || []
+    const next = order.includes(id) ? order.filter((item) => item !== id) : [id, ...order]
+    await saveConfig({ instanceOrder: next })
+    toast(order.includes(id) ? `已取消置顶 ${id}` : `已置顶 ${id}`, 'success')
+  }
+
+  /** 拖拽排序：把源版本移动到目标版本的位置，并保存完整顺序 */
+  async function moveVersion(sourceId: string, targetId: string) {
+    if (!sourceId || sourceId === targetId) return
+    const ids = sortedVersions.map((v) => v.id)
+    const from = ids.indexOf(sourceId)
+    const to = ids.indexOf(targetId)
+    if (from < 0 || to < 0) return
+    const next = [...ids]
+    next.splice(to, 0, next.splice(from, 1)[0])
+    await saveConfig({ instanceOrder: next })
+  }
 
   async function handleRemove(id: string) {
     if (!window.confirm(`确定要删除版本「${id}」吗？\n该操作会删除整个版本文件夹，且无法恢复。`)) return
@@ -125,20 +155,45 @@ export function Versions() {
         </div>
       ) : (
         <div className="list">
-          {versions.map((v) => {
+          {sortedVersions.map((v) => {
             const active = v.id === config.selectedVersion
+            const settings = config.versionSettings[v.id] || {}
+            const pinned = (instanceOrder || []).includes(v.id)
             return (
               <div
                 key={v.id}
                 className={`row-card${active ? ' selected' : ''}`}
                 onClick={() => saveConfig({ selectedVersion: v.id })}
-                style={{ cursor: 'pointer' }}
+                draggable
+                onDragStart={(e) => {
+                  setDragId(v.id)
+                  e.dataTransfer.effectAllowed = 'move'
+                  e.dataTransfer.setData('text/plain', v.id)
+                }}
+                onDragEnd={() => setDragId('')}
+                onDragOver={(e) => {
+                  if (!dragId) return
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'move'
+                }}
+                onDrop={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  const sourceId = dragId || e.dataTransfer.getData('text/plain')
+                  setDragId('')
+                  void moveVersion(sourceId, v.id)
+                }}
+                style={{ cursor: 'pointer', opacity: dragId === v.id ? 0.5 : 1 }}
+                title="拖动可调整版本顺序"
               >
-                <div className={`loader-badge ${v.loader}`}>{LOADER_SHORT[v.loader]}</div>
+                <div className={`loader-badge ${v.loader}`} title={settings.icon ? '自定义图标' : undefined}>
+                  {settings.icon || LOADER_SHORT[v.loader]}
+                </div>
                 <div className="row-main">
                   <div className="row-name">
                     {v.id}
                     {active && <span className="tag primary">当前</span>}
+                    {pinned && <span className="tag">置顶</span>}
                     {v.coreVersion && v.coreVersion !== v.id && (
                       <span className="tag" title="该版本实际使用的游戏核心版本">
                         核心 {v.coreVersion}
@@ -159,8 +214,25 @@ export function Versions() {
                       </>
                     )}
                   </div>
+                  {settings.note && (
+                    <div className="row-meta" title={settings.note}>
+                      <span className="muted" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {settings.note}
+                      </span>
+                    </div>
+                  )}
                 </div>
                 <div className="row-actions">
+                  <button
+                    className={`btn sm icon${pinned ? ' primary' : ''}`}
+                    title={pinned ? '取消置顶' : '置顶该版本'}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void togglePin(v.id)
+                    }}
+                  >
+                    <Icon name="pin" size={14} />
+                  </button>
                   <button
                     className="btn sm icon"
                     title="版本设置"
@@ -254,6 +326,8 @@ function VersionSettingsModal({ version, onClose }: { version: LocalVersion; onC
   const toast = useStore((s) => s.toast)
 
   const saved: VersionSettings = config.versionSettings[version.id] || {}
+  const [note, setNote] = useState(saved.note || '')
+  const [icon, setIcon] = useState(saved.icon || '')
   const [memory, setMemory] = useState(saved.memoryMB ? String(saved.memoryMB) : '')
   const [javaPath, setJavaPath] = useState(saved.javaPath || '')
   const [jvmArgs, setJvmArgs] = useState(saved.jvmArgs || '')
@@ -273,6 +347,8 @@ function VersionSettingsModal({ version, onClose }: { version: LocalVersion; onC
 
   async function handleSave() {
     const next: VersionSettings = {}
+    if (note.trim()) next.note = note.trim()
+    if (icon.trim()) next.icon = icon.trim()
     const mem = parseInt(memory, 10)
     if (mem > 0) next.memoryMB = mem
     if (javaPath) next.javaPath = javaPath
@@ -320,6 +396,28 @@ function VersionSettingsModal({ version, onClose }: { version: LocalVersion; onC
         <div className="modal-body">
           <div className="field-desc" style={{ marginBottom: 8 }}>
             内存、Java、窗口等设置只对当前版本生效；留空的项与「跟随全局」的开关继续使用全局设置。
+          </div>
+
+          <div className="field">
+            <div className="field-label">备注与图标</div>
+            <div className="field-body">
+              <input
+                className="input"
+                style={{ width: 56, textAlign: 'center' }}
+                value={icon}
+                maxLength={2}
+                placeholder="图标"
+                title="支持一个 Emoji 或 1–2 个字符，显示在版本卡片左侧"
+                onChange={(e) => setIcon(e.target.value)}
+              />
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 160 }}
+                value={note}
+                placeholder="备注，例如：生存存档 / 朋友服 1.20.1"
+                onChange={(e) => setNote(e.target.value)}
+              />
+            </div>
           </div>
 
           <div className="field">

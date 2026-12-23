@@ -232,12 +232,18 @@ HyperZoLauncher-Data/
 
 ### 微软正版登录
 
-开箱即可登录。若登录失败，界面会提示具体的 AADSTS 错误码及中文说明。
+启动器内置了一个 Azure 应用（客户端）ID，开箱即可登录。若要使用自己的应用：
+
+1. 在 [Azure 门户](https://portal.azure.com/) 注册应用，账户类型选择支持个人 Microsoft 账号
+2. 平台选择「移动和桌面应用程序」，启用公共客户端流
+3. 重定向 URI 填写 `http://localhost`（启动器回调使用动态端口，无需填写端口与路径）
+4. 将「应用程序(客户端) ID」填入设置页的微软登录配置
+
+若登录失败，界面会提示具体的 AADSTS 错误码及中文说明。
 
 ### CurseForge
 
-CurseForge 可正常搜索下载。
-如果需要更稳定的CurseForge连接，需要 API Key。获取方式：
+CurseForge 的搜索与下载接口需要 API Key。获取方式：
 
 1. 访问 [CurseForge 开发者控制台](https://console.curseforge.com/) 申请 API Key
 2. 在设置页填入 Key 并保存，程序会校验有效性
@@ -249,12 +255,14 @@ CurseForge 可正常搜索下载。
 
 ### 启动器更新
 
-设置页「启动器信息与更新」使用源码内置的 `LAUNCHER_UPDATE_REPO` 常量。设置页默认不显示仓库地址，仅提供检查与更新操作：
+设置页「启动器信息与更新」使用源码内置的 `LAUNCHER_UPDATE_REPO` 常量，当前仓库为 `miku823/HyperZoLancher`，检查该仓库 GitHub Releases 的最新发布。设置页默认不显示仓库地址，仅提供检查与更新操作：
 
 - 有新版本时显示版本号与发布说明，可一键下载安装
 - GitHub 直连失败或超时后自动切换 `gh-proxy.com` 镜像，更新检查与更新包下载均支持回退，不关闭 HTTPS 证书校验
 - 便携版无法在运行时覆盖自身 exe，安装时由 PowerShell 脚本等待启动器退出后替换文件并重新启动
 - 更新包与更新脚本默认存放于启动器所在目录下的 `update` 文件夹（该目录不可写时退回系统临时目录），替换成功后自动删除更新包
+- 发布时请把便携版产物（`HyperZoLauncher x.y.z.exe`）上传为 Release 附件，标签使用版本号（如 `1.1.0`、`v1.1.0` 或 `HyperZoLancher-v1.1.0`）
+
 ---
 
 ## 已知限制

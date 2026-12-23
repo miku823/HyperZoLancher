@@ -5,6 +5,7 @@ import type {
   Account,
   CrashReport,
   DownloadProgress,
+  HealthReport,
   JavaInfo,
   LaunchProgress,
   LauncherConfig,
@@ -51,8 +52,10 @@ interface State {
   javaScanning: boolean
   /** 最近一次异常退出的诊断结果 */
   crash: CrashReport | null
-  /** 递增后主页启动体检会重新检查 */
-  healthTick: number
+  /** 最近一次启动前体检的结果 */
+  healthReport: HealthReport | null
+  /** 上述结果对应的游戏版本 */
+  healthVersionId: string
   toasts: ToastItem[]
 
   init: () => Promise<void>
@@ -73,6 +76,7 @@ interface State {
   setProgress: (p: DownloadProgress | null) => void
   setLaunchProgress: (p: LaunchProgress | null) => void
   setCrash: (report: CrashReport | null) => void
+  setHealth: (report: HealthReport | null, versionId: string) => void
   launch: () => Promise<void>
   killGame: () => Promise<void>
 }
@@ -100,7 +104,8 @@ export const useStore = create<State>((set, get) => ({
   gameRunning: false,
   javaScanning: false,
   crash: null,
-  healthTick: 0,
+  healthReport: null,
+  healthVersionId: '',
   toasts: [],
 
   init: async () => {
@@ -267,6 +272,7 @@ export const useStore = create<State>((set, get) => ({
   },
   setLaunchProgress: (launchProgress) => set({ launchProgress }),
   setCrash: (crash) => set({ crash }),
+  setHealth: (healthReport, healthVersionId) => set({ healthReport, healthVersionId }),
 
   killGame: async () => {
     try {
@@ -298,6 +304,8 @@ export const useStore = create<State>((set, get) => ({
     set({ launching: true, launchProgress: { stage: 'account', message: '正在准备启动…', percent: 3 } })
     try {
       const res = await window.api.game.launch()
+      // 启动前的体检结果同步给主页的启动体检卡片
+      if (res.health) get().setHealth(res.health, config.selectedVersion)
       if (res.ok) {
         set({ gameRunning: true })
         get().toast('游戏已启动', 'success')
@@ -309,8 +317,8 @@ export const useStore = create<State>((set, get) => ({
             percent: 100,
           },
         })
-        // 启动失败若来自体检，回到主页并让启动体检重新检查
-        if (res.health) set({ page: 'home', healthTick: get().healthTick + 1 })
+        // 启动失败若来自体检，回到主页查看体检结果
+        if (res.health) set({ page: 'home' })
         get().toast(res.message, 'error')
       }
     } catch (err) {

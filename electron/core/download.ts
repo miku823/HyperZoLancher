@@ -96,9 +96,20 @@ export async function downloadFile(
   signal?: AbortSignal,
 ): Promise<void> {
   ensureDir(path.dirname(dest))
+  // 统一先写入 .part 分片，校验通过后再替换正式文件，避免中断留下损坏文件
+  const part = `${dest}.part`
+  const sizeOf = (file: string) => {
+    try {
+      return fs.statSync(file).size
+    } catch {
+      return 0
+    }
+  }
   let lastErr: unknown
   for (let i = 0; i <= retries; i++) {
     await waitIfPaused(signal)
+    // 已有分片时从断点继续，服务器不支持则自动退回整包下载
+    let start = signal?.aborted ? 0 : sizeOf(part)
     const controller = new AbortController()
     const timer = setTimeout(() => {
       // 暂停期间不计为网络超时，恢复后由后续重试继续保护连接
@@ -108,19 +119,32 @@ export async function downloadFile(
     const onAbort = () => controller.abort()
     signal?.addEventListener('abort', onAbort)
     try {
-      const res = await netFetch(url, {
-        headers: { 'User-Agent': UA, ...(extraHeaders || {}) },
-        signal: controller.signal,
-      })
+      const headers: Record<string, string> = { 'User-Agent': UA, ...(extraHeaders || {}) }
+      if (start > 0) headers.Range = `bytes=${start}-`
+      const res = await netFetch(url, { headers, signal: controller.signal })
+      // 分片已超出服务器文件长度（文件被替换或压缩），清空分片后重新整包下载
+      if (start > 0 && res.status === 416) {
+        fs.rmSync(part, { force: true })
+        throw new Error('续传分片已失效，正在重新下载')
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      let resumed = start > 0 && res.status === 206
+      if (resumed) {
+        // 校验服务器返回的区间起点，起点不一致时放弃续传
+        const range = /bytes\s+(\d+)-/i.exec(res.headers.get('content-range') || '')
+        if (range && Number(range[1]) !== start) resumed = false
+      }
+      if (!resumed) start = 0
       const body = res.body as unknown as ReadableStream<Uint8Array> | null
       if (!body) {
         const buf = Buffer.from(await res.arrayBuffer())
-        fs.writeFileSync(dest, buf)
+        if (resumed) fs.appendFileSync(part, buf)
+        else fs.writeFileSync(part, buf)
         onBytes?.(buf.length, buf.length, 0)
       } else {
-        const total = Number(res.headers.get('content-length')) || 0
-        let done = 0
+        const length = Number(res.headers.get('content-length')) || 0
+        const total = length > 0 ? start + length : 0
+        let done = start
         let lastEmit = 0
         const startedAt = Date.now()
         const counter = new Transform({
@@ -132,8 +156,9 @@ export async function downloadFile(
               const now = Date.now()
               if (onBytes && (now - lastEmit > 150 || (total > 0 && done >= total))) {
                 lastEmit = now
-                const speed = done / Math.max(0.2, (now - startedAt) / 1000)
-                onBytes(done, total, speed)
+                // 速度只统计本次连接实际传输的字节，避免续传时速度虚高
+                const speed = (done - start) / Math.max(0.2, (now - startedAt) / 1000)
+                onBytes(done, total || done, speed)
               }
               cb(null, chunk)
             } catch (err) {
@@ -141,9 +166,20 @@ export async function downloadFile(
             }
           },
         })
-        await pipeline(Readable.fromWeb(body as any), counter, fs.createWriteStream(dest))
-        onBytes?.(done, total || done, 0)
+        await pipeline(
+          Readable.fromWeb(body as any),
+          counter,
+          fs.createWriteStream(part, { flags: resumed ? 'a' : 'w' }),
+        )
+        // 校验分片大小与服务器声明一致，不一致时保留分片并重试
+        if (total > 0 && sizeOf(part) !== total) {
+          throw new Error('下载文件不完整，正在续传剩余部分')
+        }
+        onBytes?.(total || done, total || done, 0)
       }
+      // 校验通过后替换正式文件，失败时保留分片供下次续传
+      fs.rmSync(dest, { force: true })
+      fs.renameSync(part, dest)
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
       throwIfCancelled(signal)
@@ -152,9 +188,9 @@ export async function downloadFile(
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
       if (signal?.aborted) {
-        // 取消时删除未下载完的文件，避免留下损坏的半成品
+        // 取消时删除分片，避免留下损坏的半成品
         try {
-          fs.rmSync(dest, { force: true })
+          fs.rmSync(part, { force: true })
         } catch {
           /* 文件被占用时忽略 */
         }

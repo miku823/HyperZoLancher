@@ -143,6 +143,16 @@ const api: LauncherApi = {
     openDir: () => ipcRenderer.invoke('mods:openDir'),
     checkUpdates: (gameDir, versionId) => ipcRenderer.invoke('mods:checkUpdates', gameDir, versionId),
     update: (filePath, update) => ipcRenderer.invoke('mods:update', filePath, update),
+    environment: (gameDir, versionId) => ipcRenderer.invoke('mods:environment', gameDir, versionId),
+    updatePolicies: () => ipcRenderer.invoke('mods:updatePolicies'),
+    setUpdatePolicy: (policy) => ipcRenderer.invoke('mods:setUpdatePolicy', policy),
+    clearUpdatePolicy: (key) => ipcRenderer.invoke('mods:clearUpdatePolicy', key),
+    clearAllUpdatePolicies: () => ipcRenderer.invoke('mods:clearAllUpdatePolicies'),
+    enterSafeMode: (gameDir, versionId) => ipcRenderer.invoke('mods:enterSafeMode', gameDir, versionId),
+    exitSafeMode: () => ipcRenderer.invoke('mods:exitSafeMode'),
+    importFile: (filePath, gameDir, versionId, replace) =>
+      ipcRenderer.invoke('mods:importFile', filePath, gameDir, versionId, replace),
+    exportList: (gameDir, versionId) => ipcRenderer.invoke('mods:exportList', gameDir, versionId),
   },
   download: {
     list: () => ipcRenderer.invoke('download:list'),
