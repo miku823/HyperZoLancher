@@ -6,6 +6,7 @@ import { httpFetch } from './http'
 import { log } from './log'
 import type {
   DownloadProgress,
+  ResourceDependencyRef,
   ResourceFile,
   ResourceHit,
   ResourceSearchResult,
@@ -60,6 +61,7 @@ interface CfFile {
   downloadUrl?: string | null
   gameVersions?: string[]
   isAvailable?: boolean
+  dependencies?: Array<{ modId: number; relationType: number }>
 }
 
 function apiConfig(): { bases: string[]; key: string } {
@@ -137,6 +139,13 @@ function loaderNames(gameVersions: string[] | undefined): string[] {
   return (gameVersions || []).filter((v) => known.includes(v.toLowerCase()))
 }
 
+function dependencyType(relationType: number): ResourceDependencyRef['type'] {
+  if (relationType === 1) return 'embedded'
+  if (relationType === 3) return 'required'
+  if (relationType === 6) return 'incompatible'
+  return 'optional'
+}
+
 function mapFile(f: CfFile): ResourceVersion {
   const files: ResourceFile[] = [
     {
@@ -155,7 +164,25 @@ function mapFile(f: CfFile): ResourceVersion {
     files,
     datePublished: f.fileDate,
     downloads: f.downloadCount || 0,
+    dependencies: (f.dependencies || []).map((d) => ({
+      projectId: String(d.modId),
+      type: dependencyType(d.relationType),
+    })),
   }
+}
+
+/** 获取 CurseForge 项目的规范 ID 与标题 */
+export async function cfProject(projectId: string): Promise<{ id: string; title: string }> {
+  const project = await api<CfMod>(`/mods/${encodeURIComponent(projectId)}`)
+  return { id: String(project.id || projectId), title: project.name || projectId }
+}
+
+/** 按文件 ID 获取单个 CurseForge 版本 */
+export async function cfVersion(projectId: string, versionId: string): Promise<ResourceVersion> {
+  const file = await api<CfFile>(
+    `/mods/${encodeURIComponent(projectId)}/files/${encodeURIComponent(versionId)}`,
+  )
+  return mapFile(file)
 }
 
 /** 在 CurseForge 搜索资源 */

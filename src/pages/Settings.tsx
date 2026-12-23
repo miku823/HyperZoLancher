@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Icon } from '../components/icons'
-import { AccountAvatar } from '../components/SkinAvatar'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL, TYPE_LABEL } from '../utils/format'
 import type { LauncherUpdate } from '../shared/types'
@@ -63,10 +62,8 @@ export function Settings() {
   const refreshJava = useStore((s) => s.refreshJava)
   const refreshVersions = useStore((s) => s.refreshVersions)
   const toast = useStore((s) => s.toast)
-  const setPage = useStore((s) => s.setPage)
   const setProgress = useStore((s) => s.setProgress)
 
-  const [nameDraft, setNameDraft] = useState(config.playerName)
   const [dirDraft, setDirDraft] = useState(config.gameDir)
   const [jvmDraft, setJvmDraft] = useState(config.jvmArgs)
   const [widthDraft, setWidthDraft] = useState(String(config.gameWidth))
@@ -91,13 +88,9 @@ export function Settings() {
   const [updateMessage, setUpdateMessage] = useState('')
   const [updateInfo, setUpdateInfo] = useState<LauncherUpdate | null>(null)
 
-  const accounts = useStore((s) => s.accounts)
-  const currentAccountId = useStore((s) => s.currentAccountId)
-  const account = accounts.find((a) => a.id === currentAccountId) || null
   /** 当前所选版本要求的 Java 大版本 */
   const requiredJava = versions.find((v) => v.id === config.selectedVersion)?.javaVersion || 17
 
-  useEffect(() => setNameDraft(config.playerName), [config.playerName])
   useEffect(() => setDirDraft(config.gameDir), [config.gameDir])
   useEffect(() => setJvmDraft(config.jvmArgs), [config.jvmArgs])
   useEffect(() => setProxyDraft(config.proxyUrl), [config.proxyUrl])
@@ -147,9 +140,34 @@ export function Settings() {
   async function pickJavaFile() {
     const p = await window.api.dialog.pickJava()
     if (!p) return
-    await saveConfig({ javaPath: p })
+    await saveConfig({
+      javaPath: p,
+      javaIgnoredPaths: (config.javaIgnoredPaths || []).filter(
+        (saved) => saved.toLowerCase() !== p.toLowerCase(),
+      ),
+    })
     await refreshJava(p)
     toast('Java 路径已更新', 'success')
+  }
+
+  /** 仅从列表移除 Java，不删除磁盘上的运行时文件 */
+  async function removeJavaFromList(javaPath: string) {
+    const removed = javas.find((j) => j.path === javaPath)
+    if (!removed) return
+    await saveConfig({
+      javaPath: config.javaPath.toLowerCase() === javaPath.toLowerCase() ? '' : config.javaPath,
+      javaDeepPaths: (config.javaDeepPaths || []).filter(
+        (saved) => saved.toLowerCase() !== javaPath.toLowerCase(),
+      ),
+      javaIgnoredPaths: [
+        ...(config.javaIgnoredPaths || []).filter(
+          (saved) => saved.toLowerCase() !== javaPath.toLowerCase(),
+        ),
+        javaPath,
+      ],
+    })
+    await refreshJava()
+    toast(`已从列表移除 Java ${removed.major}`, 'success')
   }
 
   /** 下载并安装当前版本需要的 Java */
@@ -159,8 +177,15 @@ export function Settings() {
       const res = await window.api.java.download(requiredJava)
       toast(res.message, res.ok ? 'success' : 'error')
       if (res.ok) {
+        if (res.path) {
+          await saveConfig({
+            javaPath: res.path,
+            javaIgnoredPaths: (config.javaIgnoredPaths || []).filter(
+              (saved) => saved.toLowerCase() !== res.path!.toLowerCase(),
+            ),
+          })
+        }
         await refreshJava()
-        if (res.path) await saveConfig({ javaPath: res.path })
       }
     } catch (err) {
       toast(`Java 下载失败：${(err as Error).message}`, 'error')
@@ -311,45 +336,7 @@ export function Settings() {
 
       <div className="settings-grid">
         <div className="settings-stack">
-          <Section title="账号与外观" icon="user">
-            <div className="row" style={{ gap: 14, marginBottom: 10 }}>
-              <AccountAvatar
-                accountId={account?.id}
-                name={account?.name || nameDraft || 'steve'}
-                size={54}
-                radius={12}
-              />
-              <div className="grow">
-                <div style={{ fontSize: 14, fontWeight: 600 }}>{account?.name || nameDraft || '未命名玩家'}</div>
-                <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>
-                  {account
-                    ? account.type === 'microsoft'
-                      ? '微软正版账号 · 已登录'
-                      : account.type === 'authlib'
-                        ? `外置登录 · ${account.authlibName || '皮肤站'}`
-                        : '离线登录模式'
-                    : '离线登录模式 · 支持 3-16 位字符'}
-                </div>
-              </div>
-              <button className="btn sm" onClick={() => setPage('account')}>
-                <Icon name="user" size={13} />
-                管理账号
-              </button>
-            </div>
-            <Field label="玩家名称">
-              <input
-                className="input"
-                maxLength={16}
-                value={nameDraft}
-                onChange={(e) => setNameDraft(e.target.value)}
-                onBlur={() => {
-                  const v = nameDraft.trim() || 'Steve'
-                  setNameDraft(v)
-                  saveConfig({ playerName: v })
-                }}
-                placeholder="请输入玩家名"
-              />
-            </Field>
+          <Section title="外观设置" icon="sparkles">
             <Field label="主题模式">
               <div className="row" style={{ gap: 6 }}>
                 {THEME_MODES.map((m) => (
@@ -505,154 +492,6 @@ export function Settings() {
               中点击该版本的设置按钮，未填写的项继续沿用这里的全局设置。
             </div>
           </Section>
-        </div>
-
-        <div className="settings-stack">
-          <Section title="Java 与性能" icon="memory" hint={activeVersion ? TYPE_LABEL[activeVersion.type] : ''}>
-            <Field label="自动分配内存">
-              <Switch on={config.autoMemory} onChange={(v) => saveConfig({ autoMemory: v })} />
-            </Field>
-            <Field label="内存上限">
-              <input
-                type="range"
-                className="range"
-                min={512}
-                max={maxMem}
-                step={256}
-                value={Math.min(config.memoryMB, maxMem)}
-                disabled={config.autoMemory}
-                onChange={(e) => saveConfig({ memoryMB: parseInt(e.target.value, 10), autoMemory: false })}
-              />
-              <span className="mono" style={{ width: 78, textAlign: 'right' }}>
-                {config.memoryMB} MB
-              </span>
-            </Field>
-            <Field label="启动游戏时进行内存优化">
-              <Switch
-                on={config.autoMemoryOptimize}
-                onChange={(v) => saveConfig({ autoMemoryOptimize: v })}
-              />
-            </Field>
-            <div className="field-desc">
-              开启后，每次启动游戏前都会自动整理后台进程内存并回收启动器内存，再启动游戏。
-            </div>
-            <Field label="内存优化">
-              <button className="btn sm" disabled={memOptimizing} onClick={optimizeMemoryNow}>
-                {memOptimizing ? (
-                  <Icon name="refresh" size={13} className="spin" />
-                ) : (
-                  <Icon name="memory" size={13} />
-                )}
-                立即优化内存
-              </button>
-              {memResult && (
-                <span className="field-desc" style={{ maxWidth: 300 }}>
-                  {memResult}
-                </span>
-              )}
-            </Field>
-            <div className="field-desc">
-              压缩后台进程占用的物理内存，缓解游戏启动时的内存压力；不会影响正在运行的 Java
-              游戏进程。
-            </div>
-            <Field label="Java 路径">
-              <select
-                className="input"
-                value={config.javaPath}
-                onChange={(e) => saveConfig({ javaPath: e.target.value })}
-              >
-                <option value="">自动选择（按版本匹配）</option>
-                {config.javaPath && !javas.some((j) => j.path === config.javaPath) && (
-                  <option value={config.javaPath}>已保存的 Java · {config.javaPath}</option>
-                )}
-                {javas.map((j) => (
-                  <option key={j.path} value={j.path}>
-                    Java {j.major} · {j.vendor} · {javaDirName(j.path)}
-                  </option>
-                ))}
-              </select>
-              <button className="btn icon" title="浏览 Java" onClick={pickJavaFile}>
-                <Icon name="folder" size={15} />
-              </button>
-              <button
-                className="btn icon"
-                title="重新检测"
-                disabled={javaScanning}
-                onClick={() => refreshJava()}
-              >
-                <Icon name="refresh" size={15} className={javaScanning ? 'spin' : undefined} />
-              </button>
-              <button
-                className="btn sm"
-                title="扫描所有磁盘，查找便携版 / 绿色版 JDK；扫描结果会被记住，下次启动无需再扫描"
-                disabled={javaScanning}
-                onClick={() => refreshJava(undefined, true)}
-              >
-                <Icon name="search" size={13} className={javaScanning ? 'spin' : undefined} />
-                深度扫描
-              </button>
-            </Field>
-
-            {javas.length > 0 && (
-              <div className="java-list">
-                {javas.map((j) => (
-                  <div
-                    key={j.path}
-                    className={`java-item${config.javaPath === j.path ? ' active' : ''}`}
-                    title={j.path}
-                    onClick={() => saveConfig({ javaPath: j.path })}
-                  >
-                    <span className="tag primary">Java {j.major}</span>
-                    <div className="grow" style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {j.vendor} · {j.version}
-                      </div>
-                      <div
-                        className="mono muted"
-                        style={{ fontSize: 10, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                      >
-                        {j.path}
-                      </div>
-                    </div>
-                    {config.javaPath === j.path && <Icon name="check" size={14} />}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div className="field-desc" style={{ paddingBottom: 6 }}>
-              {javaScanning
-                ? '正在扫描系统中的 Java…（深度扫描会遍历所有磁盘，耗时较长）'
-                : javas.length === 0
-                  ? '未检测到 Java，请手动指定 java.exe 路径，或点击「深度扫描」查找便携版 JDK。'
-                  : `已检测到 ${javas.length} 个 Java 运行时，最高 Java ${javas[0].major}。点击列表中的项目即可指定使用。深度扫描结果会被记住，下次启动无需再次扫描全盘。`}
-            </div>
-            <Field label="一键安装 Java">
-              <button className="btn sm" disabled={javaDownloading} onClick={() => void downloadJava()}>
-                <Icon
-                  name={javaDownloading ? 'refresh' : 'java'}
-                  size={13}
-                  className={javaDownloading ? 'spin' : undefined}
-                />
-                {javaDownloading ? '正在下载…' : `下载 Java ${requiredJava}`}
-              </button>
-              <span className="field-desc" style={{ maxWidth: 320, marginTop: 0 }}>
-                {activeVersion
-                  ? `「${activeVersion.id}」需要 Java ${requiredJava}，缺失时可自动下载到启动器目录的 java 文件夹。`
-                  : `下载 Temurin JDK 到启动器目录的 java 文件夹，安装后自动设为默认 Java。`}
-              </span>
-            </Field>
-            <Field label="JVM 参数">
-              <textarea
-                className="input"
-                style={{ height: 60, padding: '8px 11px', resize: 'vertical', lineHeight: 1.6 }}
-                value={jvmDraft}
-                placeholder="-XX:+UseG1GC 等，用空格分隔"
-                onChange={(e) => setJvmDraft(e.target.value)}
-                onBlur={() => saveConfig({ jvmArgs: jvmDraft.trim() })}
-              />
-            </Field>
-          </Section>
 
           <Section title="下载设置" icon="download">
             <Field label="下载源">
@@ -763,6 +602,165 @@ export function Settings() {
               申请 CurseForge API Key
             </button>
           </Section>
+        </div>
+
+        <div className="settings-stack">
+          <Section title="Java 与性能" icon="memory" hint={activeVersion ? TYPE_LABEL[activeVersion.type] : ''}>
+            <Field label="自动分配内存">
+              <Switch on={config.autoMemory} onChange={(v) => saveConfig({ autoMemory: v })} />
+            </Field>
+            <Field label="内存上限">
+              <input
+                type="range"
+                className="range"
+                min={512}
+                max={maxMem}
+                step={256}
+                value={Math.min(config.memoryMB, maxMem)}
+                disabled={config.autoMemory}
+                onChange={(e) => saveConfig({ memoryMB: parseInt(e.target.value, 10), autoMemory: false })}
+              />
+              <span className="mono" style={{ width: 78, textAlign: 'right' }}>
+                {config.memoryMB} MB
+              </span>
+            </Field>
+            <Field label="启动游戏时进行内存优化">
+              <Switch
+                on={config.autoMemoryOptimize}
+                onChange={(v) => saveConfig({ autoMemoryOptimize: v })}
+              />
+            </Field>
+            <div className="field-desc">
+              开启后，每次启动游戏前都会自动整理后台进程内存并回收启动器内存，再启动游戏。
+            </div>
+            <Field label="内存优化">
+              <button className="btn sm" disabled={memOptimizing} onClick={optimizeMemoryNow}>
+                {memOptimizing ? (
+                  <Icon name="refresh" size={13} className="spin" />
+                ) : (
+                  <Icon name="memory" size={13} />
+                )}
+                立即优化内存
+              </button>
+              {memResult && (
+                <span className="field-desc" style={{ maxWidth: 300 }}>
+                  {memResult}
+                </span>
+              )}
+            </Field>
+            <div className="field-desc">
+              压缩后台进程占用的物理内存，缓解游戏启动时的内存压力；不会影响正在运行的 Java
+              游戏进程。
+            </div>
+            <Field label="Java 路径">
+              <select
+                className="input"
+                value={config.javaPath}
+                onChange={(e) => saveConfig({ javaPath: e.target.value })}
+              >
+                <option value="">自动选择（按版本匹配）</option>
+                {config.javaPath && !javas.some((j) => j.path === config.javaPath) && (
+                  <option value={config.javaPath}>已保存的 Java · {config.javaPath}</option>
+                )}
+                {javas.map((j) => (
+                  <option key={j.path} value={j.path}>
+                    Java {j.major} · {j.vendor} · {javaDirName(j.path)}
+                  </option>
+                ))}
+              </select>
+              <button className="btn icon" title="浏览 Java" onClick={pickJavaFile}>
+                <Icon name="folder" size={15} />
+              </button>
+              <button
+                className="btn icon"
+                title="重新检测"
+                disabled={javaScanning}
+                onClick={() => refreshJava()}
+              >
+                <Icon name="refresh" size={15} className={javaScanning ? 'spin' : undefined} />
+              </button>
+              <button
+                className="btn sm"
+                title="扫描所有磁盘，查找便携版 / 绿色版 JDK；扫描结果会被记住，下次启动无需再扫描"
+                disabled={javaScanning}
+                onClick={() => refreshJava(undefined, true)}
+              >
+                <Icon name="search" size={13} className={javaScanning ? 'spin' : undefined} />
+                深度扫描
+              </button>
+            </Field>
+
+            {javas.length > 0 && (
+              <div className="java-list">
+                {javas.map((j) => (
+                  <div
+                    key={j.path}
+                    className={`java-item${config.javaPath === j.path ? ' active' : ''}`}
+                    title={j.path}
+                    onClick={() => saveConfig({ javaPath: j.path })}
+                  >
+                    <span className="tag primary">Java {j.major}</span>
+                    <div className="grow" style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {j.vendor} · {j.version}
+                      </div>
+                      <div
+                        className="mono muted"
+                        style={{ fontSize: 10, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                      >
+                        {j.path}
+                      </div>
+                    </div>
+                    {config.javaPath === j.path && <Icon name="check" size={14} />}
+                    <button
+                      className="btn sm icon ghost"
+                      title="从列表移除（不删除磁盘文件）"
+                      disabled={javaScanning}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void removeJavaFromList(j.path)
+                      }}
+                    >
+                      <Icon name="trash" size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="field-desc" style={{ paddingBottom: 6 }}>
+              {javaScanning
+                ? '正在扫描系统中的 Java…（深度扫描会遍历所有磁盘，耗时较长）'
+                : javas.length === 0
+                  ? '未检测到 Java，请手动指定 java.exe 路径，或点击「深度扫描」查找便携版 JDK。'
+                  : `已检测到 ${javas.length} 个 Java 运行时，最高 Java ${javas[0].major}。点击列表中的项目即可指定使用；删除按钮只从列表移除，不删除磁盘文件，手动浏览可重新添加。`}
+            </div>
+            <Field label="一键安装 Java">
+              <button className="btn sm" disabled={javaDownloading} onClick={() => void downloadJava()}>
+                <Icon
+                  name={javaDownloading ? 'refresh' : 'java'}
+                  size={13}
+                  className={javaDownloading ? 'spin' : undefined}
+                />
+                {javaDownloading ? '正在下载…' : `下载 Java ${requiredJava}`}
+              </button>
+              <span className="field-desc" style={{ maxWidth: 320, marginTop: 0 }}>
+                {activeVersion
+                  ? `「${activeVersion.id}」需要 Java ${requiredJava}，缺失时可自动下载到启动器目录的 java 文件夹。`
+                  : `下载 Temurin JDK 到启动器目录的 java 文件夹，安装后自动设为默认 Java。`}
+              </span>
+            </Field>
+            <Field label="JVM 参数">
+              <textarea
+                className="input"
+                style={{ height: 60, padding: '8px 11px', resize: 'vertical', lineHeight: 1.6 }}
+                value={jvmDraft}
+                placeholder="-XX:+UseG1GC 等，用空格分隔"
+                onChange={(e) => setJvmDraft(e.target.value)}
+                onBlur={() => saveConfig({ jvmArgs: jvmDraft.trim() })}
+              />
+            </Field>
+          </Section>
 
           <Section title="启动器信息与更新" icon="refresh">
             <div className="field-desc">
@@ -811,7 +809,7 @@ export function Settings() {
             <div className="settings-about-grid">
               <div className="settings-about-item">
                 <span>启动器版本</span>
-                <b>HyperZoLauncher {system?.appVersion || '1.0.9'}</b>
+                <b>HyperZoLauncher {system?.appVersion || '1.1.0'}</b>
               </div>
               <div className="settings-about-item">
                 <span>运行环境</span>

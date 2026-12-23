@@ -15,6 +15,7 @@ import type {
   DeviceCodeInfo,
   LogLine,
   SkinInfo,
+  CapeInfo,
   ResourceSearchResult,
   ResourceSource,
   ResourceVersion,
@@ -23,6 +24,11 @@ import type {
   SaveEntry,
   SaveBackup,
   CrashReport,
+  ModDependency,
+  DownloadTask,
+  InstanceBackup,
+  HealthReport,
+  HealthCheckId,
 } from './types'
 
 export type Source = 'official' | 'bmclapi'
@@ -38,6 +44,8 @@ export interface ResourceSearchArgs {
 }
 
 export interface ResourceInstallArgs {
+  /** 下载任务中心显示名称 */
+  title?: string
   projectId: string
   versionId?: string
   type: ResourceType
@@ -46,6 +54,8 @@ export interface ResourceInstallArgs {
   loader?: string
   /** 模组安装目标版本（该版本的 mods 目录） */
   targetVersionId?: string
+  /** 已由用户统一确认的必需前置，先于主模组安装 */
+  dependencies?: ResourceInstallArgs[]
 }
 
 export interface AccountState {
@@ -182,6 +192,8 @@ export interface LauncherApi {
       source?: ResourceSource,
     ): Promise<ResourceVersion[]>
     install(args: ResourceInstallArgs): Promise<OpResult>
+    /** 递归解析当前 Mod 的必需前置，并选择适配目标实例的文件 */
+    dependencies(args: ResourceInstallArgs): Promise<ModDependency[]>
     /** 校验 CurseForge API Key 是否有效 */
     verifyKey(key: string): Promise<OpResult>
   }
@@ -193,6 +205,12 @@ export interface LauncherApi {
     get(accountId: string, force?: boolean): Promise<SkinInfo>
     upload(accountId: string, variant: 'classic' | 'slim'): Promise<SkinInfo | null>
     reset(accountId: string): Promise<SkinInfo>
+    setVariant(accountId: string, variant: 'classic' | 'slim'): Promise<SkinInfo>
+  }
+  cape: {
+    list(accountId: string): Promise<CapeInfo[]>
+    activate(accountId: string, capeId: string): Promise<CapeInfo[]>
+    hide(accountId: string): Promise<CapeInfo[]>
   }
   game: {
     launch(): Promise<LaunchResult>
@@ -220,9 +238,31 @@ export interface LauncherApi {
     /** 更新单个模组到指定版本，cancelled 表示用户取消了下载 */
     update(filePath: string, update: ModUpdate): Promise<{ ok: boolean; cancelled: boolean }>
   }
-  /** 下载任务控制：中断正在进行的版本 / 模组 / 整合包下载 */
+  instances: {
+    backup(versionId?: string): Promise<{ ok: boolean; message: string; file?: string }>
+    list(): Promise<InstanceBackup[]>
+    restore(file: string, targetVersionId?: string): Promise<OpResult>
+    import(targetVersionId?: string): Promise<OpResult>
+    remove(file: string): Promise<boolean>
+    openDir(): Promise<void>
+  }
+  health: {
+    check(versionId?: string): Promise<HealthReport | null>
+    repair(id: HealthCheckId, versionId?: string): Promise<OpResult>
+    repairAll(versionId?: string): Promise<OpResult>
+  }
+  /** 下载任务中心：真实控制主进程中的下载与文件写入 */
   download: {
-    cancel(): Promise<boolean>
+    list(): Promise<DownloadTask[]>
+    cancel(id?: string): Promise<boolean>
+    pause(id: string): Promise<boolean>
+    resume(id: string): Promise<boolean>
+    retry(id: string): Promise<OpResult>
+    pauseAll(): Promise<number>
+    resumeAll(): Promise<number>
+    cancelAll(): Promise<number>
+    clearFinished(): Promise<number>
+    onChange(cb: (tasks: DownloadTask[]) => void): () => void
   }
   launcher: {
     /** 检查 GitHub Releases 是否有新版本 */

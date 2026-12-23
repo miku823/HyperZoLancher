@@ -109,6 +109,8 @@ export interface LauncherConfig {
   proxyUrl: string
   /** 深度扫描记录到的 Java 路径，下次启动直接复用，无需再次全盘扫描 */
   javaDeepPaths: string[]
+  /** 用户从列表移除的 Java 路径，自动检测时不再显示 */
+  javaIgnoredPaths: string[]
 }
 
 export type ProxyMode = 'system' | 'custom' | 'off'
@@ -159,6 +161,14 @@ export interface SkinInfo {
   fetchedAt: number
 }
 
+/** 正版账号已拥有的披风 */
+export interface CapeInfo {
+  id: string
+  state: 'ACTIVE' | 'INACTIVE'
+  url: string
+  alias: string
+}
+
 export interface AuthlibProfile {
   name: string
   id: string
@@ -183,6 +193,8 @@ export type DownloadStage =
   | 'error'
 
 export interface DownloadProgress {
+  /** 对应的下载任务 ID，便于浮窗与任务中心联动 */
+  taskId?: string
   stage: DownloadStage
   message: string
   current: number
@@ -242,6 +254,8 @@ export interface LaunchResult {
   ok: boolean
   message: string
   pid?: number
+  /** 启动前体检未通过时返回完整报告 */
+  health?: HealthReport
 }
 
 export interface SystemInfo {
@@ -347,6 +361,12 @@ export interface ResourceFile {
   primary: boolean
 }
 
+export interface ResourceDependencyRef {
+  projectId: string
+  versionId?: string
+  type: 'required' | 'optional' | 'incompatible' | 'embedded'
+}
+
 export interface ResourceVersion {
   id: string
   name: string
@@ -356,6 +376,19 @@ export interface ResourceVersion {
   files: ResourceFile[]
   datePublished: string
   downloads: number
+  dependencies?: ResourceDependencyRef[]
+}
+
+/** 安装模组前解析出的前置依赖及兼容文件 */
+export interface ModDependency {
+  projectId: string
+  source: ResourceSource
+  title: string
+  required: boolean
+  version: ResourceVersion | null
+  /** 目标实例中已存在同名文件，无需重复下载 */
+  installed: boolean
+  error?: string
 }
 
 export interface ResourceSearchResult {
@@ -418,4 +451,56 @@ export interface CrashReport {
   crashFile?: string
   /** 游戏日志文件路径 */
   logFile?: string
+}
+
+export type DownloadTaskStatus = 'running' | 'paused' | 'completed' | 'failed' | 'cancelled'
+export type DownloadTaskKind =
+  | 'version'
+  | 'resource'
+  | 'modpack'
+  | 'mod-update'
+  | 'java'
+  | 'launcher-update'
+  | 'repair'
+  | 'sakura'
+
+/** 主进程内保留下载任务；失败任务在本次启动器运行期间可重试 */
+export interface DownloadTask {
+  id: string
+  kind: DownloadTaskKind
+  title: string
+  status: DownloadTaskStatus
+  progress: DownloadProgress
+  createdAt: number
+  updatedAt: number
+  error?: string
+  message?: string
+}
+
+export interface InstanceBackup {
+  file: string
+  name: string
+  versionId: string
+  coreVersion: string
+  size: number
+  time: number
+}
+
+export type HealthCheckId = 'java' | 'version' | 'mods'
+export interface HealthCheck {
+  id: HealthCheckId
+  title: string
+  status: 'ok' | 'warn' | 'error'
+  message: string
+  detail: string
+  /** 是否存在可自动执行的修复动作 */
+  repairable: boolean
+}
+
+export interface HealthReport {
+  versionId: string
+  time: number
+  /** 没有 error 级问题时允许启动 */
+  ok: boolean
+  checks: HealthCheck[]
 }

@@ -168,6 +168,20 @@ export async function checkLauncherUpdate(): Promise<UpdateCheckResult> {
   return { ok: true, message: `发现新版本 ${version}`, update }
 }
 
+/** 校验下载结果确实是完整的 Windows 可执行文件，避免用损坏或半截文件替换启动器 */
+function isValidPortableExe(file: string): boolean {
+  try {
+    if (fs.statSync(file).size < 1024 * 1024) return false
+    const fd = fs.openSync(file, 'r')
+    const head = Buffer.alloc(2)
+    fs.readSync(fd, head, 0, 2, 0)
+    fs.closeSync(fd)
+    return head.toString('latin1') === 'MZ'
+  } catch {
+    return false
+  }
+}
+
 /** 下载更新包到启动器目录下的 update 文件夹，返回本地路径 */
 export async function downloadUpdate(
   assetUrl: string,
@@ -205,6 +219,7 @@ export async function downloadUpdate(
         signal,
       )
       preferredGithubMirror = usingMirror ? GITHUB_MIRROR : ''
+      if (!isValidPortableExe(dest)) throw new Error('更新包不是完整的 Windows 程序')
       onProgress({ stage: 'update', message: '更新包下载完成', current: 1, total: 1, file: safeName })
       return dest
     } catch (err) {
@@ -229,6 +244,7 @@ function psQuote(p: string): string {
 /**
  * 便携版更新：当前 exe 无法自我覆盖，因此启动一个等待进程退出的脚本，
  * 由脚本替换文件并重新启动启动器，随后启动器退出。
+ * 便携版外壳要等启动器退出并清理临时目录后才释放 exe，因此替换会等待外壳退出并反复重试。
  */
 export function applyPortableUpdate(newExe: string): void {
   if (process.platform !== 'win32') throw new Error('自动更新目前仅支持 Windows 便携版')
@@ -238,25 +254,70 @@ export function applyPortableUpdate(newExe: string): void {
   const target = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
   if (!fs.existsSync(target)) throw new Error('找不到当前启动器文件，无法自动替换')
 
+  const scriptPath = path.join(updateDir(), 'hyperzo-update.ps1')
+  const logPath = path.join(updateDir(), 'update.log')
+  const newSize = fs.statSync(newExe).size
   const pid = process.pid
+  // 便携版外壳进程在启动器退出后仍占用 exe
+  const shellPid = process.ppid
   const script = [
     `$ErrorActionPreference = 'SilentlyContinue'`,
+    `$target = ${psQuote(target)}`,
+    `$newExe = ${psQuote(newExe)}`,
+    `$logPath = ${psQuote(logPath)}`,
+    `function Write-UpdateLog([string]$text) {`,
+    `  try { Add-Content -LiteralPath $logPath -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $text) -Encoding UTF8 } catch {}`,
+    `}`,
     `$targetPid = ${pid}`,
+    `$shellPid = ${shellPid}`,
+    `$waitShell = $false`,
+    `Write-UpdateLog ("准备用新版本替换：" + $target)`,
     `for ($i = 0; $i -lt 240; $i++) {`,
     `  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }`,
     `  Start-Sleep -Milliseconds 500`,
     `}`,
-    `Start-Sleep -Milliseconds 400`,
-    `try {`,
-    `  Copy-Item -LiteralPath ${psQuote(newExe)} -Destination ${psQuote(target)} -Force -ErrorAction Stop`,
-    `  Remove-Item -LiteralPath ${psQuote(newExe)} -Force -ErrorAction SilentlyContinue`,
-    `} catch {`,
+    `if ($shellPid -gt 0 -and $shellPid -ne $targetPid) {`,
+    `  $shellPath = (Get-Process -Id $shellPid -ErrorAction SilentlyContinue).Path`,
+    `  if ($shellPath -and ($shellPath -eq $target)) { $waitShell = $true }`,
     `}`,
-    `Start-Process -FilePath ${psQuote(target)}`,
+    `if ($waitShell) {`,
+    `  for ($i = 0; $i -lt 120; $i++) {`,
+    `    if (-not (Get-Process -Id $shellPid -ErrorAction SilentlyContinue)) { break }`,
+    `    Start-Sleep -Milliseconds 500`,
+    `  }`,
+    `}`,
+    `$replaced = $false`,
+    `$backup = "${target}.old"`,
+    `for ($i = 0; $i -lt 120; $i++) {`,
+    `  if (-not (Test-Path -LiteralPath $newExe)) { break }`,
+    `  try {`,
+    `    Copy-Item -LiteralPath $newExe -Destination $target -Force -ErrorAction Stop`,
+    `    if ((Get-Item -LiteralPath $target).Length -eq ${newSize}) { $replaced = $true; break }`,
+    `  } catch {}`,
+    `  try {`,
+    `    Move-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop`,
+    `    Copy-Item -LiteralPath $newExe -Destination $target -Force -ErrorAction Stop`,
+    `    if ((Get-Item -LiteralPath $target).Length -eq ${newSize}) { $replaced = $true; break }`,
+    `  } catch {}`,
+    `  if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $target)) {`,
+    `    Move-Item -LiteralPath $backup -Destination $target -Force`,
+    `  }`,
+    `  Start-Sleep -Milliseconds 500`,
+    `}`,
+    `if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $target)) {`,
+    `  Move-Item -LiteralPath $backup -Destination $target -Force`,
+    `}`,
+    `if ($replaced) {`,
+    `  Remove-Item -LiteralPath $newExe -Force`,
+    `  Remove-Item -LiteralPath $backup -Force`,
+    `  Write-UpdateLog '已用新版本替换旧版启动器'`,
+    `} else {`,
+    `  Write-UpdateLog '自动替换失败：文件被占用或目录无写入权限，新版本保留在 update 目录'`,
+    `}`,
+    `Start-Process -FilePath $target`,
     `Remove-Item -LiteralPath $PSCommandPath -Force`,
   ].join('\r\n')
 
-  const scriptPath = path.join(updateDir(), 'hyperzo-update.ps1')
   // PowerShell 5 需要 BOM 才能正确识别 UTF-8 中文路径
   fs.writeFileSync(scriptPath, '\ufeff' + script, 'utf8')
   log('info', `启动更新脚本替换启动器：${target}`)

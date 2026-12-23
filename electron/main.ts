@@ -23,9 +23,33 @@ import { requestDeviceCode, pollDeviceCode, loginWithMicrosoft, refreshMicrosoft
 import { webLogin } from './core/auth/msWebLogin'
 import { friendlyAuthError, applyProxy } from './core/http'
 import { authlibLogin, ensureAuthlibJar, normalizeServer } from './core/auth/authlib'
-import { getSkin, uploadSkin, resetSkin, uploadOfflineAvatar, offlineSkinFile } from './core/skin'
+import { getSkin, uploadSkin, resetSkin, uploadOfflineAvatar, setOfflineSkinVariant, offlineSkinFile, getCapes, activateCape, hideCape } from './core/skin'
 import { ensureSkinServer, registerOfflineSkin, stopSkinServer } from './core/skinServer'
-import { beginJob, cancelJob, endJob, isCancelled } from './core/cancel'
+import { isCancelled } from './core/cancel'
+import {
+  attachDownloadProgress,
+  cancelAllDownloadTasks,
+  cancelDownloadTask,
+  clearFinishedDownloadTasks,
+  listDownloadTasks,
+  pauseAllDownloadTasks,
+  pauseDownloadTask,
+  resumeAllDownloadTasks,
+  resumeDownloadTask,
+  retryDownloadTask,
+  runDownloadTask,
+  setDownloadTaskSink,
+  type DownloadTaskResult,
+} from './core/downloadTasks'
+import { resolveModDependencies } from './core/dependencies'
+import {
+  createInstanceBackup,
+  deleteInstanceBackup,
+  instanceBackupRoot,
+  listInstanceBackups,
+  restoreInstanceBackup,
+} from './core/instanceBackups'
+import { checkHealth, repairHealth } from './core/health'
 import { applyPortableUpdate, checkLauncherUpdate, downloadUpdate } from './core/update'
 import type { Account, ResourceSource, ResourceType } from '../src/shared/types'
 import { scanMods, toggleMod, deleteMod, checkModUpdates, updateMod } from './core/mods'
@@ -33,7 +57,14 @@ import { downloadJavaRuntime } from './core/javaDownload'
 import { listSaves, backupSave, listBackups, restoreBackup, deleteBackup, backupRoot } from './core/saves'
 import { diagnose, exportBundle } from './core/crash'
 import { log, setLogSink } from './core/log'
-import type { DownloadProgress, LaunchProgress, MemoryOptimizeResult, ModUpdate } from '../src/shared/types'
+import type {
+  DownloadProgress,
+  HealthCheckId,
+  LaunchProgress,
+  MemoryOptimizeResult,
+  ModUpdate,
+} from '../src/shared/types'
+import type { ResourceInstallArgs } from '../src/shared/api'
 
 // 允许主进程与渲染进程手动触发 GC，配合内存优化使用
 app.commandLine.appendSwitch('js-flags', '--expose-gc')
@@ -99,7 +130,7 @@ function createWindow() {
 }
 
 function sendProgress(p: DownloadProgress) {
-  mainWindow?.webContents.send('launcher:progress', p)
+  mainWindow?.webContents.send('launcher:progress', attachDownloadProgress(p))
 }
 
 function sendLaunchProgress(p: LaunchProgress) {
@@ -267,6 +298,42 @@ async function resolveLaunchAccount(): Promise<LaunchAccount> {
   throw new Error('未知的账号类型，请重新登录。')
 }
 
+function healthArgs(versionId: string) {
+  const effective = effectiveLaunchSettings(versionId)
+  const rootDir = resolveGameDir(effective.gameDir)
+  return {
+    rootDir,
+    instanceDir: effectiveGameDirFor(versionId),
+    versionId,
+    javaPath: effective.javaPath || undefined,
+  }
+}
+
+async function repairHealthItem(
+  id: HealthCheckId,
+  versionId: string,
+  signal: AbortSignal,
+): Promise<DownloadTaskResult> {
+  const args = healthArgs(versionId)
+  if (id === 'java') {
+    const version = scanVersions(args.rootDir).find((item) => item.id === versionId)
+    const major = requiredJavaMajor(version?.coreVersion || versionId, version?.javaVersion)
+    const result = await downloadJavaRuntime(major, sendProgress, signal)
+    if (result.ok && result.path) {
+      const cfg = loadConfig()
+      saveConfig({
+        versionJava: { ...cfg.versionJava, [versionId]: result.path },
+        versionSettings: {
+          ...cfg.versionSettings,
+          [versionId]: { ...cfg.versionSettings[versionId], javaPath: result.path },
+        },
+      })
+    }
+    return result
+  }
+  return repairHealth({ ...args, id, onProgress: sendProgress, signal })
+}
+
 function accountState() {
   return { accounts: loadAccounts(), currentId: loadConfig().currentAccountId }
 }
@@ -359,10 +426,14 @@ function registerIpc() {
       source: 'official' | 'bmclapi',
       name?: string,
     ) => {
-      const signal = beginJob('download')
+      return runDownloadTask('version', `安装版本 ${name?.trim() || id}`, async (signal) => {
+      let root = ''
+      let targetId = ''
+      let targetExisted = false
       try {
-        const root = gameDirOf(gameDir)
-        const targetId = (name || '').trim() || id
+        root = gameDirOf(gameDir)
+        targetId = (name || '').trim() || id
+        targetExisted = fs.existsSync(path.join(versionsDir(root), targetId))
         const invalid = validateVersionName(targetId)
         if (invalid) return { ok: false, message: invalid }
         if (fs.existsSync(path.join(versionsDir(root), targetId))) {
@@ -378,13 +449,15 @@ function registerIpc() {
         })
         return { ok: true, message: '安装完成', id: targetId }
       } catch (err) {
+        if (root && targetId && !targetExisted) {
+          fs.rmSync(path.join(versionsDir(root), targetId), { recursive: true, force: true })
+        }
         const cancelled = cancelledResult(err)
         if (cancelled) return cancelled
         log('error', `安装失败：${(err as Error).message}`)
         return { ok: false, message: `安装失败：${(err as Error).message}` }
-      } finally {
-        endJob('download', signal)
       }
+    })
     },
   )
 
@@ -398,10 +471,14 @@ function registerIpc() {
       source: 'official' | 'bmclapi',
       name?: string,
     ) => {
-      const signal = beginJob('download')
+      return runDownloadTask('version', `安装 Fabric ${name?.trim() || mc}`, async (signal) => {
+      let root = ''
+      let targetId = ''
+      let targetExisted = false
       try {
-        const root = gameDirOf(gameDir)
-        const targetId = (name || '').trim() || mc
+        root = gameDirOf(gameDir)
+        targetId = (name || '').trim() || mc
+        targetExisted = fs.existsSync(path.join(versionsDir(root), targetId))
         const invalid = validateVersionName(targetId)
         if (invalid) return { ok: false, message: invalid }
         if (targetId !== mc && fs.existsSync(path.join(versionsDir(root), targetId))) {
@@ -410,13 +487,15 @@ function registerIpc() {
         const id = await installFabric(root, mc, loader, source, sendProgress, targetId, signal)
         return { ok: true, message: '安装完成', id }
       } catch (err) {
+        if (root && targetId && !targetExisted) {
+          fs.rmSync(path.join(versionsDir(root), targetId), { recursive: true, force: true })
+        }
         const cancelled = cancelledResult(err)
         if (cancelled) return cancelled
         log('error', `Fabric 安装失败：${(err as Error).message}`)
         return { ok: false, message: `安装失败：${(err as Error).message}` }
-      } finally {
-        endJob('download', signal)
       }
+    })
     },
   )
 
@@ -453,10 +532,14 @@ function registerIpc() {
       source: 'official' | 'bmclapi',
       name?: string,
     ) => {
-      const signal = beginJob('download')
+      return runDownloadTask('version', `安装 Quilt ${name?.trim() || mc}`, async (signal) => {
+      let root = ''
+      let targetId = ''
+      let targetExisted = false
       try {
-        const root = gameDirOf(gameDir)
-        const targetId = (name || '').trim() || mc
+        root = gameDirOf(gameDir)
+        targetId = (name || '').trim() || mc
+        targetExisted = fs.existsSync(path.join(versionsDir(root), targetId))
         const invalid = validateVersionName(targetId)
         if (invalid) return { ok: false, message: invalid }
         if (targetId !== mc && fs.existsSync(path.join(versionsDir(root), targetId))) {
@@ -465,13 +548,15 @@ function registerIpc() {
         const id = await installQuilt(root, mc, loader, source, sendProgress, targetId, signal)
         return { ok: true, message: '安装完成', id }
       } catch (err) {
+        if (root && targetId && !targetExisted) {
+          fs.rmSync(path.join(versionsDir(root), targetId), { recursive: true, force: true })
+        }
         const cancelled = cancelledResult(err)
         if (cancelled) return cancelled
         log('error', `Quilt 安装失败：${(err as Error).message}`)
         return { ok: false, message: `安装失败：${(err as Error).message}` }
-      } finally {
-        endJob('download', signal)
       }
+    })
     },
   )
 
@@ -503,10 +588,14 @@ function registerIpc() {
       source: 'official' | 'bmclapi',
       name?: string,
     ) => {
-      const signal = beginJob('download')
+      return runDownloadTask('version', `安装 Forge ${name?.trim() || mc}`, async (signal) => {
+      let root = ''
+      let targetId = ''
+      let targetExisted = false
       try {
-        const root = gameDirOf(gameDir)
-        const targetId = (name || '').trim() || mc
+        root = gameDirOf(gameDir)
+        targetId = (name || '').trim() || mc
+        targetExisted = fs.existsSync(path.join(versionsDir(root), targetId))
         const invalid = validateVersionName(targetId)
         if (invalid) return { ok: false, message: invalid }
         if (targetId !== mc && fs.existsSync(path.join(versionsDir(root), targetId))) {
@@ -525,13 +614,15 @@ function registerIpc() {
         })
         return { ok: true, message: `Forge 安装完成：${id}`, id }
       } catch (err) {
+        if (root && targetId && !targetExisted) {
+          fs.rmSync(path.join(versionsDir(root), targetId), { recursive: true, force: true })
+        }
         const cancelled = cancelledResult(err)
         if (cancelled) return cancelled
         log('error', `Forge 安装失败：${(err as Error).message}`)
         return { ok: false, message: `安装失败：${(err as Error).message}` }
-      } finally {
-        endJob('download', signal)
       }
+    })
     },
   )
 
@@ -545,10 +636,14 @@ function registerIpc() {
       source: 'official' | 'bmclapi',
       name?: string,
     ) => {
-      const signal = beginJob('download')
+      return runDownloadTask('version', `安装 NeoForge ${name?.trim() || mc}`, async (signal) => {
+      let root = ''
+      let targetId = ''
+      let targetExisted = false
       try {
-        const root = gameDirOf(gameDir)
-        const targetId = (name || '').trim() || mc
+        root = gameDirOf(gameDir)
+        targetId = (name || '').trim() || mc
+        targetExisted = fs.existsSync(path.join(versionsDir(root), targetId))
         const invalid = validateVersionName(targetId)
         if (invalid) return { ok: false, message: invalid }
         if (targetId !== mc && fs.existsSync(path.join(versionsDir(root), targetId))) {
@@ -567,13 +662,15 @@ function registerIpc() {
         })
         return { ok: true, message: `NeoForge 安装完成：${id}`, id }
       } catch (err) {
+        if (root && targetId && !targetExisted) {
+          fs.rmSync(path.join(versionsDir(root), targetId), { recursive: true, force: true })
+        }
         const cancelled = cancelledResult(err)
         if (cancelled) return cancelled
         log('error', `NeoForge 安装失败：${(err as Error).message}`)
         return { ok: false, message: `安装失败：${(err as Error).message}` }
-      } finally {
-        endJob('download', signal)
       }
+    })
     },
   )
 
@@ -582,15 +679,20 @@ function registerIpc() {
     // 未显式指定时带上已保存的 Java 路径，保证重启后仍能被识别并显示
     const saved = cfg.javaPath
     const cached = cfg.javaDeepPaths || []
-    const list = await detectJava(custom || saved || undefined, !!deep, cached)
+    const ignored = new Set((cfg.javaIgnoredPaths || []).map((p) => p.toLowerCase()))
+    const list = (await detectJava(custom || saved || undefined, !!deep, cached)).filter(
+      (j) => !ignored.has(j.path.toLowerCase()),
+    )
     if (deep) {
       // 记住深度扫描找到的路径，下次启动直接复用，不再全盘扫描
-      const merged = [...new Set([...cached, ...list.map((j) => j.path)])]
+      const merged = [...new Set([...cached, ...list.map((j) => j.path)])].filter(
+        (p) => !ignored.has(p.toLowerCase()),
+      )
       saveConfig({ javaDeepPaths: merged })
       log('info', `深度扫描完成，已缓存 ${merged.length} 个 Java 路径`)
     } else if (cached.length) {
-      // 清理已被删除或卸载的路径，避免缓存无限增长
-      const alive = cached.filter((p) => fs.existsSync(p))
+      // 清理已被删除、卸载或手动移除的路径，避免缓存无限增长
+      const alive = cached.filter((p) => fs.existsSync(p) && !ignored.has(p.toLowerCase()))
       if (alive.length !== cached.length) saveConfig({ javaDeepPaths: alive })
     }
     return list
@@ -648,45 +750,57 @@ function registerIpc() {
     return result
   })
 
-  ipcMain.handle(
-    'resources:install',
-    async (
-      _e,
-      args: {
-        projectId: string
-        versionId?: string
-        type: ResourceType
-        source?: ResourceSource
-        gameVersion?: string
-        loader?: string
-        targetVersionId?: string
-      },
-    ) => {
-      const signal = beginJob('download')
+  ipcMain.handle('resources:dependencies', async (_e, args: ResourceInstallArgs) => {
+    const cfg = loadConfig()
+    const targetVersionId = args.targetVersionId || cfg.selectedVersion
+    const local = scanVersions(gameDirOf()).find((item) => item.id === targetVersionId)
+    const gameVersion = local?.coreVersion || local?.inheritsFrom || args.gameVersion || ''
+    const detectedLoader = local?.loader === 'optifine' ? 'forge' : local?.loader || ''
+    const loader = detectedLoader || args.loader || ''
+    if (!targetVersionId || !gameVersion || !loader || loader === 'vanilla') {
+      throw new Error('无法确定目标实例的游戏版本或 Mod 加载器')
+    }
+    return resolveModDependencies({
+      projectId: args.projectId,
+      versionId: args.versionId,
+      source: args.source,
+      gameVersion,
+      loader,
+      modsDir: resourcesTargetDir('mod', targetVersionId),
+    })
+  })
+
+  ipcMain.handle('resources:install', async (_e, args: ResourceInstallArgs) => {
+    const kind = args.type === 'modpack' ? 'modpack' : 'resource'
+    return runDownloadTask(kind, `下载 ${args.title || args.projectId}`, async (signal) => {
+      const downloaded: string[] = []
+      let existingFiles = new Set<string>()
+      const ordered = args.type === 'mod' && args.dependencies?.length
+        ? [...args.dependencies, args]
+        : [args]
       try {
         const cfg = loadConfig()
         if (args.type === 'modpack') {
           const cache = ensureDir(path.join(APP_DIR, 'cache', 'modpacks'))
-          const dl =
-            args.source === 'curseforge'
-              ? await cfDownloadResource({
-                  projectId: args.projectId,
-                  versionId: args.versionId,
-                  type: 'modpack',
-                  destDir: cache,
-                  gameVersion: args.gameVersion,
-                  onProgress: sendProgress,
-                  signal,
-                })
-              : await downloadResourceFile({
-                  projectId: args.projectId,
-                  versionId: args.versionId,
-                  type: 'modpack',
-                  destDir: cache,
-                  gameVersion: args.gameVersion,
-                  onProgress: sendProgress,
-                  signal,
-                })
+          const dl = args.source === 'curseforge'
+            ? await cfDownloadResource({
+                projectId: args.projectId,
+                versionId: args.versionId,
+                type: 'modpack',
+                destDir: cache,
+                gameVersion: args.gameVersion,
+                onProgress: sendProgress,
+                signal,
+              })
+            : await downloadResourceFile({
+                projectId: args.projectId,
+                versionId: args.versionId,
+                type: 'modpack',
+                destDir: cache,
+                gameVersion: args.gameVersion,
+                onProgress: sendProgress,
+                signal,
+              })
           const result = await importModpack({
             filePath: dl.filePath,
             gameDir: cfg.gameDir,
@@ -699,40 +813,48 @@ function registerIpc() {
           if (result.ok && result.versionId) saveConfig({ selectedVersion: result.versionId })
           return { ok: result.ok, message: result.message, id: result.versionId }
         }
+
         const destDir = resourcesTargetDir(args.type, args.targetVersionId)
-        const { filePath } =
-          args.source === 'curseforge'
-            ? await cfDownloadResource({
-                projectId: args.projectId,
-                versionId: args.versionId,
-                type: args.type,
-                destDir,
-                gameVersion: args.gameVersion,
-                loader: args.loader,
-                onProgress: sendProgress,
-                signal,
-              })
-            : await downloadResourceFile({
-                projectId: args.projectId,
-                versionId: args.versionId,
-                type: args.type,
-                destDir,
-                gameVersion: args.gameVersion,
-                loader: args.loader,
-                onProgress: sendProgress,
-                signal,
-              })
-        return { ok: true, message: `已下载到 ${destDir}：${path.basename(filePath)}`, id: path.basename(filePath) }
+        existingFiles = new Set(fs.readdirSync(destDir))
+        let rootFile = ''
+        for (const item of ordered) {
+          const common = {
+            projectId: item.projectId,
+            versionId: item.versionId,
+            type: item.type,
+            destDir,
+            gameVersion: item.gameVersion || args.gameVersion,
+            loader: item.loader || args.loader,
+            onProgress: sendProgress,
+            signal,
+          }
+          const { filePath } = item.source === 'curseforge'
+            ? await cfDownloadResource(common)
+            : await downloadResourceFile(common)
+          downloaded.push(filePath)
+          if (item === args) rootFile = filePath
+        }
+        for (const file of downloaded) {
+          // 用户明确安装启用版本后，移除同名禁用副本，避免实例中出现重复条目
+          fs.rmSync(`${file}.disabled`, { force: true })
+        }
+        const message = ordered.length > 1
+          ? `已安装主 Mod 与 ${ordered.length - 1} 个必需前置到 ${destDir}`
+          : `已下载到 ${destDir}：${path.basename(rootFile)}`
+        return { ok: true, message, id: path.basename(rootFile) }
       } catch (err) {
+        if (ordered.length > 1) {
+          for (const file of downloaded) {
+            if (!existingFiles.has(path.basename(file))) fs.rmSync(file, { force: true })
+          }
+        }
         const cancelled = cancelledResult(err)
         if (cancelled) return cancelled
         log('error', `资源下载失败：${(err as Error).message}`)
         return { ok: false, message: `下载失败：${(err as Error).message}` }
-      } finally {
-        endJob('download', signal)
       }
-    },
-  )
+    })
+  })
 
   ipcMain.handle('modpack:import', async (_e, gameDir: string | undefined, fallbackVersionId?: string) => {
     const picked = await dialog.showOpenDialog(mainWindow!, {
@@ -741,7 +863,7 @@ function registerIpc() {
       properties: ['openFile'],
     })
     if (picked.canceled || !picked.filePaths[0]) return { ok: false, message: '已取消导入' }
-    const signal = beginJob('download')
+    return runDownloadTask('modpack', `导入整合包 ${path.basename(picked.filePaths[0])}`, async (signal) => {
     try {
       const cfg = loadConfig()
       const result = await importModpack({
@@ -760,14 +882,49 @@ function registerIpc() {
       if (cancelled) return cancelled
       log('error', `整合包导入失败：${(err as Error).message}`)
       return { ok: false, message: `导入失败：${(err as Error).message}` }
-    } finally {
-      endJob('download', signal)
     }
+    })
+  })
+
+  // ---- 启动前体检与修复 ----
+  ipcMain.handle('health:check', (_e, versionId?: string) => {
+    const id = versionId || loadConfig().selectedVersion
+    return id ? checkHealth(healthArgs(id)) : null
+  })
+  ipcMain.handle('health:repair', async (_e, id: HealthCheckId, versionId?: string) => {
+    const selected = versionId || loadConfig().selectedVersion
+    if (!selected) return { ok: false, message: '请先选择游戏版本' }
+    return runDownloadTask('repair', `修复 ${selected} 的 ${id} 环境`, async (signal) =>
+      repairHealthItem(id, selected, signal),
+    )
+  })
+  ipcMain.handle('health:repairAll', async (_e, versionId?: string) => {
+    const selected = versionId || loadConfig().selectedVersion
+    if (!selected) return { ok: false, message: '请先选择游戏版本' }
+    return runDownloadTask('repair', `一键修复 ${selected}`, async (signal) => {
+      const report = await checkHealth(healthArgs(selected))
+      const items = report?.checks.filter((check) => check.status === 'error' && check.repairable) || []
+      if (!items.length) return { ok: true, message: '没有可自动修复的错误项' }
+      for (const check of items) {
+        const result = await repairHealthItem(check.id, selected, signal)
+        if (!result.ok) return result
+      }
+      return { ok: true, message: `已完成 ${items.length} 项修复，请复查体检结果` }
+    })
   })
 
   ipcMain.handle('game:launch', async () => {
     const cfg = loadConfig()
     if (!cfg.selectedVersion) return { ok: false, message: '请先选择一个游戏版本。' }
+
+    sendLaunchProgress({ stage: 'prepare', message: '正在执行启动前体检…', percent: 3 })
+    const health = await checkHealth(healthArgs(cfg.selectedVersion))
+    if (health && !health.ok) {
+      const count = health.checks.filter((check) => check.status === 'error').length
+      const message = `启动前体检发现 ${count} 项问题，请在主页的「启动体检」中修复后重试`
+      sendLaunchProgress({ stage: 'error', message, percent: 100 })
+      return { ok: false, message, health }
+    }
 
     stopWindowWatch?.()
     stopWindowWatch = null
@@ -882,16 +1039,15 @@ function registerIpc() {
   ipcMain.handle('sakura:status', () => getSakuraStatus())
   ipcMain.handle('sakura:setToken', (_e, token: string) => setSakuraToken(token))
   ipcMain.handle('sakura:start', async (_e, id: number) => {
-    const signal = beginJob('download')
+    return runDownloadTask('sakura', `启动樱花隧道 ${id}`, async (signal) => {
     try {
       return await startSakuraTunnel(id, sendProgress, signal)
     } catch (err) {
       if (signal.aborted) return { ok: false, message: '已取消樱花穿透客户端下载' }
       log('error', `樱花穿透隧道启动失败：${(err as Error).message}`)
       return { ok: false, message: `隧道启动失败：${(err as Error).message}` }
-    } finally {
-      endJob('download', signal)
     }
+    })
   })
   ipcMain.handle('sakura:stop', (_e, id: number) => stopSakuraTunnel(id))
 
@@ -907,13 +1063,14 @@ function registerIpc() {
     return checkModUpdates(list)
   })
   ipcMain.handle('mods:update', async (_e, filePath: string, update: ModUpdate) => {
-    const signal = beginJob('download')
-    try {
+    return runDownloadTask('mod-update', `更新 Mod ${update.fileName}`, async (signal) => {
       const result = await updateMod(filePath, update, sendProgress, signal)
-      return { ok: result === 'ok', cancelled: result === 'cancelled' }
-    } finally {
-      endJob('download', signal)
-    }
+      return {
+        ok: result === 'ok',
+        cancelled: result === 'cancelled',
+        message: result === 'ok' ? `已更新 ${update.fileName}` : result === 'cancelled' ? '已取消下载' : 'Mod 更新失败',
+      }
+    })
   })
   ipcMain.handle('mods:openDir', async () => {
     const dir = resourcesTargetDir('mod')
@@ -931,8 +1088,24 @@ function registerIpc() {
     if (/^https?:\/\//i.test(url)) await shell.openExternal(url)
   })
 
-  /** 取消当前正在进行的下载 / 安装任务 */
-  ipcMain.handle('download:cancel', () => cancelJob('download') || cancelJob('update'))
+  // ---- 下载任务中心 ----
+  ipcMain.handle('download:list', () => listDownloadTasks())
+  ipcMain.handle('download:cancel', (_e, id?: string) => cancelDownloadTask(id))
+  ipcMain.handle('download:pause', (_e, id: string) => pauseDownloadTask(id))
+  ipcMain.handle('download:resume', (_e, id: string) => resumeDownloadTask(id))
+  ipcMain.handle('download:retry', async (_e, id: string) => {
+    const pending = retryDownloadTask(id)
+    if (!pending) return { ok: false, message: '该任务当前不能重试' }
+    try {
+      return await pending
+    } catch (err) {
+      return { ok: false, message: (err as Error).message || '重试失败' }
+    }
+  })
+  ipcMain.handle('download:pauseAll', () => pauseAllDownloadTasks())
+  ipcMain.handle('download:resumeAll', () => resumeAllDownloadTasks())
+  ipcMain.handle('download:cancelAll', () => cancelAllDownloadTasks())
+  ipcMain.handle('download:clearFinished', () => clearFinishedDownloadTasks())
 
   /** 检查启动器更新（GitHub Releases） */
   ipcMain.handle('launcher:checkUpdate', async () => {
@@ -943,7 +1116,7 @@ function registerIpc() {
 
   /** 下载并安装启动器更新：便携版由脚本在退出后替换 exe 并重启 */
   ipcMain.handle('launcher:installUpdate', async (_e, assetUrl: string, assetName?: string) => {
-    const signal = beginJob('update')
+    return runDownloadTask('launcher-update', `更新启动器 ${assetName || ''}`.trim(), async (signal) => {
     try {
       const dest = await downloadUpdate(assetUrl, assetName, sendProgress, signal)
       applyPortableUpdate(dest)
@@ -955,9 +1128,8 @@ function registerIpc() {
       if (cancelled) return cancelled
       log('error', `启动器更新失败：${(err as Error).message}`)
       return { ok: false, message: `更新失败：${(err as Error).message}` }
-    } finally {
-      endJob('update', signal)
     }
+    })
   })
 
   ipcMain.handle('appearance:pickBackground', async () => {
@@ -1124,22 +1296,30 @@ function registerIpc() {
     })
     if (result.canceled || !result.filePaths[0]) return null
     return offline
-      ? uploadOfflineAvatar(accountId, result.filePaths[0])
+      ? uploadOfflineAvatar(accountId, result.filePaths[0], variant === 'slim' ? 'slim' : 'classic')
       : uploadSkin(accountId, result.filePaths[0], variant === 'slim' ? 'slim' : 'classic')
   })
 
   ipcMain.handle('skin:reset', async (_e, accountId: string) => resetSkin(accountId))
+  ipcMain.handle('skin:setVariant', async (_e, accountId: string, variant: 'classic' | 'slim') =>
+    setOfflineSkinVariant(accountId, variant === 'slim' ? 'slim' : 'classic'),
+  )
+
+  ipcMain.handle('cape:list', async (_e, accountId: string) => getCapes(accountId))
+  ipcMain.handle('cape:activate', async (_e, accountId: string, capeId: string) =>
+    activateCape(accountId, capeId),
+  )
+  ipcMain.handle('cape:hide', async (_e, accountId: string) => hideCape(accountId))
 
   // ---- Java 运行时下载 ----
   ipcMain.handle('java:download', async (_e, major: number) => {
-    const signal = beginJob('download')
-    try {
-      return await downloadJavaRuntime(major, sendProgress, signal)
-    } catch (err) {
-      return { ok: false, message: `Java 下载失败：${(err as Error).message}` }
-    } finally {
-      endJob('download', signal)
-    }
+    return runDownloadTask('java', `下载 Java ${major}`, async (signal) => {
+      try {
+        return await downloadJavaRuntime(major, sendProgress, signal)
+      } catch (err) {
+        return { ok: false, message: `Java 下载失败：${(err as Error).message}` }
+      }
+    })
   })
 
   // ---- 下载源测速 ----
@@ -1159,6 +1339,56 @@ function registerIpc() {
       officialMs,
       bmclapiMs,
     }
+  })
+
+  // ---- 完整实例备份与迁移 ----
+  function restoreInstance(file: string, targetVersionId?: string) {
+    const result = restoreInstanceBackup({ file, rootDir: gameDirOf(), targetVersionId })
+    if (result.ok && result.versionId) {
+      const id = result.versionId
+      const cfg = loadConfig()
+      saveConfig({
+        selectedVersion: id,
+        versionSettings: {
+          ...cfg.versionSettings,
+          [id]: { ...cfg.versionSettings[id], versionIsolation: true },
+        },
+      })
+    }
+    return { ...result, id: result.versionId }
+  }
+
+  ipcMain.handle('instances:backup', (_e, versionId?: string) => {
+    const id = versionId || loadConfig().selectedVersion
+    if (!id) return { ok: false, message: '请先选择要备份的游戏版本' }
+    try {
+      const args = healthArgs(id)
+      const result = createInstanceBackup({
+        rootDir: args.rootDir,
+        instanceDir: args.instanceDir,
+        versionId: id,
+      })
+      return { ok: true, message: `已备份完整实例「${id}」`, file: result.file }
+    } catch (err) {
+      return { ok: false, message: `实例备份失败：${(err as Error).message}` }
+    }
+  })
+  ipcMain.handle('instances:list', () => listInstanceBackups())
+  ipcMain.handle('instances:restore', (_e, file: string, targetVersionId?: string) =>
+    restoreInstance(file, targetVersionId),
+  )
+  ipcMain.handle('instances:import', async (_e, targetVersionId?: string) => {
+    const picked = await dialog.showOpenDialog(mainWindow!, {
+      title: '导入 HyperZoLauncher 实例备份',
+      filters: [{ name: '实例备份', extensions: ['zip'] }],
+      properties: ['openFile'],
+    })
+    if (picked.canceled || !picked.filePaths[0]) return { ok: false, message: '已取消导入' }
+    return restoreInstance(picked.filePaths[0], targetVersionId)
+  })
+  ipcMain.handle('instances:remove', (_e, file: string) => deleteInstanceBackup(file))
+  ipcMain.handle('instances:openDir', async () => {
+    await shell.openPath(instanceBackupRoot())
   })
 
   // ---- 存档管理 ----
@@ -1243,6 +1473,9 @@ function registerIpc() {
 
 setLogSink((level, text) => {
   mainWindow?.webContents.send('launcher:log', { level, text, time: Date.now() })
+})
+setDownloadTaskSink((tasks) => {
+  mainWindow?.webContents.send('download:tasks', tasks)
 })
 
 setGameExitHandler((code) => {

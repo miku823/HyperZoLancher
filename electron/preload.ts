@@ -65,6 +65,14 @@ const api: LauncherApi = {
     removeBackup: (file) => ipcRenderer.invoke('saves:removeBackup', file),
     openDir: (kind) => ipcRenderer.invoke('saves:openDir', kind),
   },
+  instances: {
+    backup: (versionId) => ipcRenderer.invoke('instances:backup', versionId),
+    list: () => ipcRenderer.invoke('instances:list'),
+    restore: (file, targetVersionId) => ipcRenderer.invoke('instances:restore', file, targetVersionId),
+    import: (targetVersionId) => ipcRenderer.invoke('instances:import', targetVersionId),
+    remove: (file) => ipcRenderer.invoke('instances:remove', file),
+    openDir: () => ipcRenderer.invoke('instances:openDir'),
+  },
   crash: {
     diagnose: (gameDir, versionId) => ipcRenderer.invoke('crash:diagnose', gameDir, versionId),
     exportBundle: (report, gameDir) => ipcRenderer.invoke('crash:export', report, gameDir),
@@ -79,6 +87,7 @@ const api: LauncherApi = {
     versions: (projectId, gameVersion, loader, source) =>
       ipcRenderer.invoke('resources:versions', projectId, gameVersion, loader, source),
     install: (args) => ipcRenderer.invoke('resources:install', args),
+    dependencies: (args) => ipcRenderer.invoke('resources:dependencies', args),
     verifyKey: (key) => ipcRenderer.invoke('resources:verifyCfKey', key),
   },
   modpack: {
@@ -90,6 +99,19 @@ const api: LauncherApi = {
     upload: (accountId: string, variant: 'classic' | 'slim') =>
       ipcRenderer.invoke('skin:upload', accountId, variant),
     reset: (accountId: string) => ipcRenderer.invoke('skin:reset', accountId),
+    setVariant: (accountId: string, variant: 'classic' | 'slim') =>
+      ipcRenderer.invoke('skin:setVariant', accountId, variant),
+  },
+  cape: {
+    list: (accountId: string) => ipcRenderer.invoke('cape:list', accountId),
+    activate: (accountId: string, capeId: string) =>
+      ipcRenderer.invoke('cape:activate', accountId, capeId),
+    hide: (accountId: string) => ipcRenderer.invoke('cape:hide', accountId),
+  },
+  health: {
+    check: (versionId) => ipcRenderer.invoke('health:check', versionId),
+    repair: (id, versionId) => ipcRenderer.invoke('health:repair', id, versionId),
+    repairAll: (versionId) => ipcRenderer.invoke('health:repairAll', versionId),
   },
   game: {
     launch: () => ipcRenderer.invoke('game:launch'),
@@ -117,7 +139,20 @@ const api: LauncherApi = {
     update: (filePath, update) => ipcRenderer.invoke('mods:update', filePath, update),
   },
   download: {
-    cancel: () => ipcRenderer.invoke('download:cancel'),
+    list: () => ipcRenderer.invoke('download:list'),
+    cancel: (id) => ipcRenderer.invoke('download:cancel', id),
+    pause: (id) => ipcRenderer.invoke('download:pause', id),
+    resume: (id) => ipcRenderer.invoke('download:resume', id),
+    retry: (id) => ipcRenderer.invoke('download:retry', id),
+    pauseAll: () => ipcRenderer.invoke('download:pauseAll'),
+    resumeAll: () => ipcRenderer.invoke('download:resumeAll'),
+    cancelAll: () => ipcRenderer.invoke('download:cancelAll'),
+    clearFinished: () => ipcRenderer.invoke('download:clearFinished'),
+    onChange: (cb) => {
+      const listener = (_e: unknown, tasks: Parameters<typeof cb>[0]) => cb(tasks)
+      ipcRenderer.on('download:tasks', listener)
+      return () => ipcRenderer.removeListener('download:tasks', listener)
+    },
   },
   launcher: {
     checkUpdate: () => ipcRenderer.invoke('launcher:checkUpdate'),

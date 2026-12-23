@@ -6,6 +6,7 @@ import { LOADER_LABEL, formatDate } from '../utils/format'
 import type {
   DownloadProgress,
   LocalVersion,
+  ModDependency,
   ResourceHit,
   ResourceSource,
   ResourceType,
@@ -132,6 +133,10 @@ function majorOf(mcVersion: string): string {
   return m ? m[1] : ''
 }
 
+function isWithinMajor(mcVersion: string, major: string): boolean {
+  return mcVersion === major || mcVersion.startsWith(`${major}.`)
+}
+
 function ProgressBar({ p }: { p: DownloadProgress }) {
   const pct = p.total > 0 ? Math.min(100, Math.round((p.current / p.total) * 100)) : 0
   const done = p.stage === 'finish' || p.stage === 'error' || p.stage === 'cancelled'
@@ -195,6 +200,8 @@ export function Resources() {
     version: ResourceVersion
     candidates: LocalVersion[]
     targetVersionId: string
+    dependencies?: ModDependency[]
+    loadingDependencies?: boolean
   } | null>(null)
 
   const [mcVersions, setMcVersions] = useState<string[]>([])
@@ -212,8 +219,17 @@ export function Resources() {
   /** 当前大版本下的小版本列表 */
   const minorVersions = useMemo(() => {
     if (!majorVersion) return mcVersions
-    return mcVersions.filter((v) => v === majorVersion || v.startsWith(`${majorVersion}.`))
+    return mcVersions.filter((v) => isWithinMajor(v, majorVersion))
   }, [mcVersions, majorVersion])
+
+  // 平台接口一次只能筛选一个小版本；选择“全部小版本”时在本地按大版本过滤。
+  // hits 始终保留未过滤结果，加载更多时才能使用正确的分页偏移量。
+  const majorFilterActive = !!majorVersion && !gameVersion
+  const visibleHits = useMemo(() => {
+    if (!majorFilterActive) return hits
+    return hits.filter((hit) => hit.versions.some((v) => isWithinMajor(v, majorVersion)))
+  }, [hits, majorFilterActive, majorVersion])
+  const hasMore = hits.length < total
 
   // 可选游戏版本列表（正式版），默认取当前版本的对应原版版本
   useEffect(() => {
@@ -323,6 +339,7 @@ export function Resources() {
   function resetFilters() {
     setQuery('')
     setApplied('')
+    setMajorVersion('')
     setGameVersion('')
     setLoader('')
   }
@@ -354,16 +371,25 @@ export function Resources() {
   }
 
   async function installFromModal(hit: ResourceHit, version: ResourceVersion) {
-    // 模组：列出全部已安装版本，由用户自行选择安装位置，不再自动匹配
+    // 只列出与当前 Mod 文件兼容的本地版本，安装目标仍由用户手动选择
     if (hit.projectType === 'mod') {
       if (versions.length === 0) {
         toast('还没有安装任何版本，请先下载游戏版本', 'error')
         return
       }
+      const supportedGames = new Set(version.gameVersions)
+      const supportedLoaders = new Set(version.loaders.map((l) => l.toLowerCase()))
+      const candidates = versions.filter((v) => {
+        const coreVersion = v.coreVersion || v.inheritsFrom || v.id
+        const gameMatches = supportedGames.size === 0 || supportedGames.has(coreVersion)
+        const loaderMatches =
+          supportedLoaders.size === 0 || supportedLoaders.has(v.loader.toLowerCase())
+        return gameMatches && loaderMatches
+      })
       setPendingMod({
         hit,
         version,
-        candidates: versions,
+        candidates,
         targetVersionId: '',
       })
       return
@@ -371,10 +397,33 @@ export function Resources() {
     await installResource(hit, version)
   }
 
-  async function installResource(hit: ResourceHit, version: ResourceVersion, targetVersionId?: string) {
+  /** 点击必需前置：收起当前安装窗口，跳转到该前置的下载版本列表 */
+  function openDependency(dependency: ModDependency) {
+    setPendingMod(null)
+    if (dependency.source !== source) setSource(dependency.source)
+    setTarget({
+      id: dependency.projectId,
+      slug: dependency.projectId,
+      title: dependency.title,
+      description: '必需前置',
+      downloads: 0,
+      follows: 0,
+      categories: [],
+      versions: [],
+      projectType: 'mod',
+    })
+  }
+
+  async function installResource(
+    hit: ResourceHit,
+    version: ResourceVersion,
+    targetVersionId?: string,
+    dependencies: ModDependency[] = [],
+  ) {
     setProgress({ stage: 'resource', message: '准备下载…', current: 0, total: 0 })
     try {
       const res = await window.api.resources.install({
+        title: hit.title,
         projectId: hit.id,
         versionId: version.id,
         type: hit.projectType,
@@ -382,6 +431,15 @@ export function Resources() {
         gameVersion: gameVersion || undefined,
         loader: hit.projectType === 'mod' ? loader || undefined : undefined,
         targetVersionId,
+        dependencies: dependencies
+          .filter((dependency) => !dependency.installed && dependency.version)
+          .map((dependency) => ({
+            projectId: dependency.projectId,
+            versionId: dependency.version!.id,
+            type: 'mod' as const,
+            source: dependency.source,
+            targetVersionId,
+          })),
       })
       if (res.ok) {
         toast(res.message, 'success')
@@ -409,8 +467,13 @@ export function Resources() {
   const subtitle = useMemo(() => {
     if (loading) return `正在从 ${sourceName} 搜索…`
     if (error) return `无法连接 ${sourceName}`
+    if (majorFilterActive) {
+      return `已加载 ${visibleHits.length} 个匹配结果 · 适配 ${majorVersion} 全部小版本${
+        hasMore ? ' · 可继续加载' : ''
+      }`
+    }
     return `共 ${total} 个结果${gameVersion ? ` · 适配 ${gameVersion}` : ''}`
-  }, [loading, error, total, gameVersion, sourceName])
+  }, [loading, error, total, gameVersion, sourceName, majorFilterActive, majorVersion, visibleHits.length, hasMore])
 
   return (
     <div className="page">
@@ -497,9 +560,7 @@ export function Resources() {
             const major = e.target.value
             manualVersion.current = true
             setMajorVersion(major)
-            const list = major
-              ? mcVersions.filter((v) => v === major || v.startsWith(`${major}.`))
-              : mcVersions
+            const list = major ? mcVersions.filter((v) => isWithinMajor(v, major)) : mcVersions
             if (!list.includes(gameVersion)) setGameVersion(list[0] || '')
           }}
         >
@@ -549,7 +610,7 @@ export function Resources() {
 
       {type === 'mod' && (
         <div className="field-desc" style={{ marginBottom: 10 }}>
-          下载模组时会自动在已安装版本中匹配适配的版本，并在安装前确认要放入的
+          下载模组时会按所选文件适配的游戏版本与加载器筛选已安装版本，并在安装前确认要放入的
           mods 文件夹。
         </div>
       )}
@@ -588,18 +649,28 @@ export function Resources() {
             重试
           </button>
         </div>
-      ) : hits.length === 0 ? (
+      ) : visibleHits.length === 0 ? (
         <div className="empty">
           <div className="empty-icon">
             <Icon name="sparkles" size={24} />
           </div>
-          <div className="empty-title">没有找到匹配的资源</div>
-          <div className="empty-desc">换个关键词，或把游戏版本筛选改成「全部游戏版本」再试试。</div>
+          <div className="empty-title">
+            {majorFilterActive && hits.length > 0 ? '当前已加载结果中没有匹配项' : '没有找到匹配的资源'}
+          </div>
+          <div className="empty-desc">
+            {hasMore ? '可以加载更多，继续查找该大版本下的资源。' : '换个关键词，或调整游戏版本筛选再试试。'}
+          </div>
+          {hasMore && (
+            <button className="btn" disabled={loadingMore} onClick={loadMore}>
+              {loadingMore ? <Icon name="refresh" size={14} className="spin" /> : <Icon name="chevronDown" size={14} />}
+              加载更多
+            </button>
+          )}
         </div>
       ) : (
         <>
           <div className="list">
-            {hits.map((hit) => (
+            {visibleHits.map((hit) => (
               <div key={hit.id} className="row-card">
                 {hit.iconUrl ? (
                   <img className="res-icon" src={hit.iconUrl} alt="" />
@@ -637,7 +708,7 @@ export function Resources() {
               </div>
             ))}
           </div>
-          {hits.length < total && (
+          {hasMore && (
             <div className="row" style={{ justifyContent: 'center', marginTop: 12 }}>
               <button className="btn" disabled={loadingMore} onClick={loadMore}>
                 {loadingMore ? <Icon name="refresh" size={14} className="spin" /> : <Icon name="chevronDown" size={14} />}
@@ -653,6 +724,7 @@ export function Resources() {
           hit={target}
           source={source}
           gameVersion={gameVersion}
+          majorVersion={majorVersion}
           loader={loader}
           onClose={() => setTarget(null)}
           onInstall={(v) => installFromModal(target, v)}
@@ -662,15 +734,50 @@ export function Resources() {
       {pendingMod && (
         <ModTargetModal
           hit={pendingMod.hit}
+          modVersion={pendingMod.version}
           candidates={pendingMod.candidates}
           targetVersionId={pendingMod.targetVersionId}
           gameDir={config.gameDir}
-          onSelect={(id) => setPendingMod({ ...pendingMod, targetVersionId: id })}
+          dependencies={pendingMod.dependencies}
+          loadingDependencies={pendingMod.loadingDependencies}
+          onOpenDependency={openDependency}
+          onSelect={(id) =>
+            setPendingMod({ ...pendingMod, targetVersionId: id, dependencies: undefined })
+          }
           onCancel={() => setPendingMod(null)}
           onConfirm={async () => {
             const pending = pendingMod
+            const targetVersionId = pending.targetVersionId || undefined
+            if (!pending.dependencies) {
+              setPendingMod({ ...pending, loadingDependencies: true })
+              try {
+                const dependencies = await window.api.resources.dependencies({
+                  projectId: pending.hit.id,
+                  versionId: pending.version.id,
+                  type: 'mod',
+                  source,
+                  gameVersion: gameVersion || undefined,
+                  loader: loader || undefined,
+                  targetVersionId,
+                })
+                setPendingMod((current) =>
+                  current ? { ...current, dependencies, loadingDependencies: false } : null,
+                )
+              } catch (err) {
+                setPendingMod((current) =>
+                  current ? { ...current, loadingDependencies: false } : null,
+                )
+                toast(`解析前置依赖失败：${(err as Error).message}`, 'error')
+              }
+              return
+            }
             setPendingMod(null)
-            await installResource(pending.hit, pending.version, pending.targetVersionId || undefined)
+            await installResource(
+              pending.hit,
+              pending.version,
+              targetVersionId,
+              pending.dependencies,
+            )
           }}
         />
       )}
@@ -678,25 +785,45 @@ export function Resources() {
   )
 }
 
-/** 安装模组前的目标确认：显示将写入哪个版本的 mods 文件夹 */
+/** 安装模组前的目标确认：仅显示与当前文件兼容的本地版本 */
 function ModTargetModal({
   hit,
+  modVersion,
   candidates,
   targetVersionId,
   gameDir,
+  dependencies,
+  loadingDependencies = false,
   onSelect,
   onCancel,
   onConfirm,
+  onOpenDependency,
 }: {
   hit: ResourceHit
+  modVersion: ResourceVersion
   candidates: LocalVersion[]
   targetVersionId: string
   gameDir: string
+  dependencies?: ModDependency[]
+  loadingDependencies?: boolean
   onSelect: (id: string) => void
   onCancel: () => void
   onConfirm: () => void | Promise<void>
+  onOpenDependency: (dependency: ModDependency) => void
 }) {
   const version = candidates.find((v) => v.id === targetVersionId) || null
+  const unresolved = dependencies?.filter((item) => !item.installed && !item.version) || []
+  const downloadCount = dependencies?.filter((item) => !item.installed && item.version).length || 0
+  const compatibility = [
+    modVersion.gameVersions.length > 0 ? `游戏版本 ${modVersion.gameVersions.join(' / ')}` : '',
+    modVersion.loaders.length > 0
+      ? `加载器 ${modVersion.loaders
+          .map((l) => LOADERS.find((item) => item.value === l.toLowerCase())?.label || l)
+          .join(' / ')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
   return (
     <Mask onClose={onCancel}>
       <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520 }}>
@@ -709,12 +836,74 @@ function ModTargetModal({
           </button>
         </div>
         <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {/* 前置依赖固定显示在最上端，点击可跳转到该前置的下载 */}
+          {loadingDependencies && (
+            <div className="row muted" style={{ justifyContent: 'center', padding: 10 }}>
+              <Icon name="refresh" size={14} className="spin" />
+              正在递归解析必需前置并匹配兼容文件…
+            </div>
+          )}
+          {dependencies && (
+            <div className="dependency-plan">
+              <div className="row-name" style={{ fontSize: 12.5 }}>
+                必需前置依赖
+                <span className="tag">{dependencies.length} 项</span>
+                <span className="dep-hint">点击可跳转下载</span>
+              </div>
+              {dependencies.length === 0 ? (
+                <div className="field-desc" style={{ margin: 0 }}>
+                  该 Mod 无需额外前置，可以直接安装。
+                </div>
+              ) : (
+                <div className="dep-list">
+                  {dependencies.map((dependency) => (
+                    <button
+                      type="button"
+                      key={dependency.projectId}
+                      className="dep-item"
+                      title={`查看《${dependency.title}》的可用下载版本`}
+                      onClick={() => onOpenDependency(dependency)}
+                    >
+                      <Icon
+                        name={dependency.installed ? 'check' : dependency.version ? 'download' : 'alert'}
+                        size={14}
+                      />
+                      <span className="dep-text">
+                        <span className="dep-name">
+                          {dependency.title}
+                          {dependency.installed && <span className="tag">已安装</span>}
+                        </span>
+                        <span className="dep-meta">
+                          {dependency.installed
+                            ? '目标实例中已存在同名文件，将跳过下载'
+                            : dependency.version
+                              ? dependency.version.versionNumber
+                              : dependency.error || '没有兼容文件'}
+                        </span>
+                      </span>
+                      <Icon name="chevronRight" size={13} className="dep-arrow" />
+                    </button>
+                  ))}
+                </div>
+              )}
+              {unresolved.length > 0 && (
+                <div className="field-desc" style={{ margin: 0, color: 'var(--red)' }}>
+                  有 {unresolved.length} 个必需前置无法解决，点击对应前置可手动下载后再试。
+                </div>
+              )}
+            </div>
+          )}
           <div style={{ fontSize: 12.5 }}>
             请选择要把《{hit.title}》安装到哪个版本的 mods 文件夹：
+          </div>
+          <div className="field-desc" style={{ marginTop: 0 }}>
+            当前文件：{modVersion.versionNumber}
+            {compatibility ? ` · 适配${compatibility}` : ' · 未标注适配范围'}
           </div>
           <select
             className="input"
             value={version?.id || ''}
+            disabled={candidates.length === 0}
             onChange={(e) => onSelect(e.target.value)}
           >
             <option value="">请选择版本…</option>
@@ -726,6 +915,15 @@ function ModTargetModal({
               </option>
             ))}
           </select>
+          {candidates.length === 0 ? (
+            <div className="field-desc" style={{ marginTop: 0, color: 'var(--red)' }}>
+              没有与该 Mod 文件兼容的已安装版本，请先安装对应的游戏版本与加载器。
+            </div>
+          ) : (
+            <div className="field-desc" style={{ marginTop: 0 }}>
+              已按适配范围筛选出 {candidates.length} 个本地版本。
+            </div>
+          )}
           {version && (
             <div className="mono muted" style={{ fontSize: 11 }}>
               {gameDir ? `${gameDir}\\versions\\${version.id}\\mods` : `versions\\${version.id}\\mods`}
@@ -738,9 +936,19 @@ function ModTargetModal({
             <button className="btn" onClick={onCancel}>
               取消
             </button>
-            <button className="btn primary" disabled={!version} onClick={onConfirm}>
-              <Icon name="download" size={14} />
-              安装到此文件夹
+            <button
+              className="btn primary"
+              disabled={!version || loadingDependencies || unresolved.length > 0}
+              onClick={onConfirm}
+            >
+              <Icon name={loadingDependencies ? 'refresh' : 'download'} size={14} className={loadingDependencies ? 'spin' : undefined} />
+              {loadingDependencies
+                ? '正在解析…'
+                : dependencies
+                  ? downloadCount > 0
+                    ? `安装主 Mod 与 ${downloadCount} 个前置`
+                    : '安装到此文件夹'
+                  : '检查前置并安装'}
             </button>
           </div>
         </div>
@@ -753,6 +961,7 @@ function VersionModal({
   hit,
   source,
   gameVersion,
+  majorVersion,
   loader,
   onClose,
   onInstall,
@@ -760,6 +969,7 @@ function VersionModal({
   hit: ResourceHit
   source: ResourceSource
   gameVersion: string
+  majorVersion: string
   loader: string
   onClose: () => void
   onInstall: (version: ResourceVersion) => void | Promise<void>
@@ -768,6 +978,11 @@ function VersionModal({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [installing, setInstalling] = useState('')
+  const visibleList = useMemo(() => {
+    if (!majorVersion || gameVersion) return list
+    return list.filter((item) => item.gameVersions.some((v) => isWithinMajor(v, majorVersion)))
+  }, [list, majorVersion, gameVersion])
+  const filterLabel = gameVersion || (majorVersion ? `${majorVersion} 全部小版本` : '')
 
   useEffect(() => {
     let cancelled = false
@@ -812,11 +1027,11 @@ function VersionModal({
             </div>
           ) : error ? (
             <div className="empty-desc" style={{ color: 'var(--red)' }}>{error}</div>
-          ) : list.length === 0 ? (
-            <div className="empty-desc">没有找到{gameVersion ? `适配 ${gameVersion} ` : ''}的文件，请更换游戏版本筛选。</div>
+          ) : visibleList.length === 0 ? (
+            <div className="empty-desc">没有找到{filterLabel ? `适配 ${filterLabel} ` : ''}的文件，请更换游戏版本筛选。</div>
           ) : (
             <div className="list" style={{ maxHeight: 420, overflowY: 'auto', paddingRight: 2 }}>
-              {list.map((v) => (
+              {visibleList.map((v) => (
                 <div key={v.id} className="row-card" style={{ padding: '9px 12px' }}>
                   <div className="row-main">
                     <div className="row-name">{v.name || v.versionNumber}</div>

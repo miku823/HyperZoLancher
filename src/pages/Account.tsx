@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Icon } from '../components/icons'
 import { AccountAvatar } from '../components/SkinAvatar'
 import { useStore } from '../store/useStore'
 import { DEFAULT_MICROSOFT_CLIENT_ID } from '../shared/defaults'
-import type { DeviceCodeInfo } from '../shared/types'
+import type { CapeInfo, DeviceCodeInfo } from '../shared/types'
 
 function errText(e: unknown): string {
   const m = (e as Error)?.message || String(e)
@@ -16,21 +16,19 @@ const TYPE_LABEL: Record<string, string> = {
   authlib: '外置',
 }
 
-type Tab = 'offline' | 'microsoft' | 'authlib' | 'skin'
+type Tab = 'offline' | 'microsoft' | 'authlib'
 
 const TABS: Array<{ key: Tab; label: string }> = [
   { key: 'offline', label: '离线账号' },
   { key: 'microsoft', label: '微软正版' },
   { key: 'authlib', label: '外置登录' },
-  { key: 'skin', label: '头像与皮肤' },
 ]
 
 /** 各标签页底部说明，用于收束版式并减少留白 */
 const NOTES: Record<Tab, string> = {
-  offline: '离线账号只在本机生效，进入正版服务器会被拒绝；需要联机正版服请使用「微软正版」或「外置登录」。',
-  microsoft: '登录凭据只保存在本机，令牌过期时启动器会提示重新登录，不会上传到其它服务。',
-  authlib: '外置登录会自动注入 authlib-injector，适用于 LittleSkin 等皮肤站；站点地址需填写完整的 Yggdrasil 接口地址。',
-  skin: '皮肤与头像保存后立即生效，离线账号的头像仅存于本机，正版账号的皮肤会同步到账号资料。',
+  offline: '离线账号只在本机生效，皮肤与手臂模型仅保存在本机；进入正版服务器请使用「微软正版」或「外置登录」。',
+  microsoft: '登录凭据只保存在本机，皮肤与披风会同步到 Mojang 官方账号资料，令牌过期时会自动尝试刷新。',
+  authlib: '外置登录会自动注入 authlib-injector，皮肤同步到对应皮肤站；站点地址需填写完整的 Yggdrasil 接口地址。',
 }
 
 export function Account() {
@@ -49,8 +47,14 @@ export function Account() {
   const [busy, setBusy] = useState(false)
   const [skinBusy, setSkinBusy] = useState(false)
   const [skinVariant, setSkinVariant] = useState<'classic' | 'slim'>('classic')
+  const [capes, setCapes] = useState<CapeInfo[]>([])
+  const [capeLoading, setCapeLoading] = useState(false)
+  const [capeBusy, setCapeBusy] = useState(false)
+  const [capeError, setCapeError] = useState('')
+  const capeRequest = useRef(0)
 
   const account = accounts.find((a) => a.id === currentId) || null
+  const activeCape = capes.find((cape) => cape.state === 'ACTIVE')
 
   const [offlineName, setOfflineName] = useState(config.playerName)
 
@@ -136,13 +140,87 @@ export function Account() {
   }
 
   useEffect(() => {
-    if (tab !== 'skin' || !account || account.type === 'offline') return
-    void loadSkin(account.id, true)
-  }, [tab, account, loadSkin])
+    if (account) setTab(account.type)
+  }, [account?.id, account?.type])
+
+  useEffect(() => {
+    if (!account || account.type !== tab) return
+    void loadSkin(account.id, account.type !== 'offline')
+  }, [tab, account?.id, account?.type, loadSkin])
 
   useEffect(() => {
     if (skin?.variant) setSkinVariant(skin.variant)
   }, [skin?.variant])
+
+  async function loadCapes(accountId: string) {
+    const request = ++capeRequest.current
+    setCapeLoading(true)
+    setCapeError('')
+    try {
+      const list = await window.api.cape.list(accountId)
+      if (request !== capeRequest.current) return
+      setCapes(list)
+    } catch (e) {
+      if (request !== capeRequest.current) return
+      setCapes([])
+      setCapeError(errText(e))
+    } finally {
+      if (request === capeRequest.current) setCapeLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    setCapes([])
+    setCapeError('')
+    setCapeBusy(false)
+    if (tab === 'microsoft' && account?.type === 'microsoft') {
+      void loadCapes(account.id)
+    } else {
+      setCapeLoading(false)
+    }
+    return () => {
+      capeRequest.current += 1
+    }
+  }, [tab, account?.id, account?.type])
+
+  async function doChangeCape(capeId?: string) {
+    if (!account || account.type !== 'microsoft' || capeBusy) return
+    const accountId = account.id
+    const request = capeRequest.current
+    setCapeBusy(true)
+    setCapeError('')
+    try {
+      const list = capeId
+        ? await window.api.cape.activate(accountId, capeId)
+        : await window.api.cape.hide(accountId)
+      if (request !== capeRequest.current) return
+      setCapes(list)
+      toast(capeId ? '披风已切换' : '已隐藏当前披风', 'success')
+    } catch (e) {
+      if (request !== capeRequest.current) return
+      const msg = errText(e)
+      setCapeError(msg)
+      toast(msg, 'error')
+    } finally {
+      if (request === capeRequest.current) setCapeBusy(false)
+    }
+  }
+
+  async function doChangeSkinVariant(variant: 'classic' | 'slim') {
+    setSkinVariant(variant)
+    if (!account || account.type !== 'offline' || !skin?.dataUrl) return
+    setSkinBusy(true)
+    try {
+      const info = await window.api.skin.setVariant(account.id, variant)
+      setSkin(info)
+      toast('离线皮肤手臂模型已更新', 'success')
+    } catch (e) {
+      setSkinVariant(skin.variant)
+      toast(errText(e), 'error')
+    } finally {
+      setSkinBusy(false)
+    }
+  }
 
   async function doUploadSkin() {
     if (!account) return
@@ -193,7 +271,7 @@ export function Account() {
             <Icon name="user" size={14} />
             我的账号
           </div>
-          <div className="account-side-hint">点击列表即可切换当前账号，删除前请先切换到其它账号。</div>
+          <div className="account-side-hint">点击列表即可切换当前账号并打开对应设置，删除前请先切换到其它账号。</div>
           {accounts.length === 0 ? (
             <div className="field-desc" style={{ marginTop: 0 }}>
               还没有账号，可在右侧创建离线账号或登录正版账号。
@@ -204,7 +282,10 @@ export function Account() {
                 <div
                   key={a.id}
                   className={`account-item${a.id === currentId ? ' active' : ''}`}
-                  onClick={() => setAccount(a.id)}
+                  onClick={() => {
+                    setTab(a.type)
+                    void setAccount(a.id)
+                  }}
                 >
                   <AccountAvatar accountId={a.id} name={a.name} size={34} radius={9} />
                   <div className="account-item-main">
@@ -267,21 +348,6 @@ export function Account() {
                 <div className="field-desc" style={{ marginTop: 0 }}>
                   离线账号仅用于单人或局域网联机，无法进入正版服务器；同一名称会复用已有账号。
                 </div>
-                {account && (
-                  <div className="account-current">
-                    <AccountAvatar accountId={account.id} name={account.name} size={42} radius={11} />
-                    <div className="account-current-info">
-                      <div className="account-current-name">{account.name}</div>
-                      <div className="account-current-meta">
-                        当前使用 · {TYPE_LABEL[account.type] || account.type}
-                      </div>
-                    </div>
-                    <button className="btn sm" onClick={() => setTab('skin')}>
-                      <Icon name="image" size={13} />
-                      头像与皮肤
-                    </button>
-                  </div>
-                )}
                 <button className="btn primary" disabled={busy} onClick={doOffline}>
                   <Icon name="check" size={14} />
                   使用离线账号
@@ -292,7 +358,7 @@ export function Account() {
             {tab === 'microsoft' && (
               <>
                 <div className="field-desc" style={{ marginTop: 0, lineHeight: 1.7 }}>
-                  已内置 Azure 应用 ID，点击下方按钮即可直接登录微软正版账号，授权完成后会自动返回启动器。
+                  点击下方按钮即可直接登录微软正版账号，授权完成后会自动返回启动器。
                 </div>
 
                 {msStatus && !device && (
@@ -433,15 +499,13 @@ export function Account() {
               </>
             )}
 
-            {tab === 'skin' && (
-              <>
-                {!account ? (
-                  <div className="field-desc" style={{ marginTop: 0 }}>
-                    还没有登录任何账号，请先创建离线账号或登录正版账号。
-                  </div>
-                ) : (
-                  <>
-                    <div className="row" style={{ gap: 16, alignItems: 'center' }}>
+            {account && account.type === tab && (
+              <div className="account-appearance">
+                <div className="account-appearance-title">
+                  <Icon name="image" size={14} />
+                  当前账号与外观
+                </div>
+                <div className="row" style={{ gap: 16, alignItems: 'center' }}>
                       <AccountAvatar accountId={account.id} name={account.name} size={112} radius={22} />
                       <div className="grow">
                         <div style={{ fontSize: 14, fontWeight: 600 }}>{account.name}</div>
@@ -449,24 +513,39 @@ export function Account() {
                           {TYPE_LABEL[account.type] || account.type} ·{' '}
                           {skin?.dataUrl
                             ? skin.source === 'local'
-                              ? '已设置本地头像'
+                              ? `已设置本地皮肤（${skin.variant === 'slim' ? '纤细' : '经典'}模型）`
                               : `已同步皮肤（${skin.variant === 'slim' ? '纤细' : '经典'}模型）`
                             : skin?.source === 'local'
-                              ? '未设置本地头像'
+                              ? '未设置本地皮肤'
                               : '暂无皮肤'}
                         </div>
                         <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
                           {skin?.source === 'local'
-                            ? '头像仅保存在本机'
+                            ? '皮肤与头像仅保存在本机'
                             : '头像取自皮肤头部，会随皮肤自动更新'}
                         </div>
+                      </div>
+                    </div>
+
+                    <div className="field">
+                      <div className="field-label">手臂模型</div>
+                      <div className="field-body">
+                        <select
+                          className="input"
+                          value={skinVariant}
+                          disabled={skinBusy}
+                          onChange={(e) => doChangeSkinVariant(e.target.value as 'classic' | 'slim')}
+                        >
+                          <option value="classic">经典（4 像素手臂）</option>
+                          <option value="slim">纤细（3 像素手臂）</option>
+                        </select>
                       </div>
                     </div>
 
                     {account.type === 'offline' ? (
                       <>
                         <div className="field-desc" style={{ marginTop: 0 }}>
-                          离线账号的头像仅保存在本机，支持 PNG / JPG / WEBP 等常见图片格式。
+                          选择 64×64 的 PNG 皮肤图片，皮肤、头像与手臂模型仅保存在本机。
                         </div>
                         <div className="row" style={{ gap: 8 }}>
                           <button className="btn primary" disabled={skinBusy} onClick={doUploadSkin}>
@@ -478,7 +557,7 @@ export function Account() {
                             ) : (
                               <>
                                 <Icon name="image" size={14} />
-                                选择本地图片
+                                选择本地皮肤
                               </>
                             )}
                           </button>
@@ -488,26 +567,12 @@ export function Account() {
                             onClick={doResetSkin}
                           >
                             <Icon name="trash" size={13} />
-                            恢复默认头像
+                            恢复默认皮肤
                           </button>
                         </div>
                       </>
                     ) : (
                       <>
-                        <div className="field">
-                          <div className="field-label">手臂模型</div>
-                          <div className="field-body">
-                            <select
-                              className="input"
-                              value={skinVariant}
-                              disabled={skinBusy}
-                              onChange={(e) => setSkinVariant(e.target.value as 'classic' | 'slim')}
-                            >
-                              <option value="classic">经典（4 像素手臂）</option>
-                              <option value="slim">纤细（3 像素手臂）</option>
-                            </select>
-                          </div>
-                        </div>
                         <div className="field-desc" style={{ marginTop: 0 }}>
                           支持 64×64 的 PNG 皮肤图片，上传后会立即同步到账号与启动器头像。
                         </div>
@@ -534,11 +599,100 @@ export function Account() {
                             恢复默认皮肤
                           </button>
                         </div>
+
+                        {account.type === 'microsoft' && (
+                          <div className="cape-section">
+                            <div className="cape-heading">
+                              <div className="grow">
+                                <div className="cape-title">正版披风</div>
+                                <div className="cape-subtitle">
+                                  {activeCape
+                                    ? `当前使用：${activeCape.alias}`
+                                    : '当前未显示披风，可选择账号已拥有的披风'}
+                                </div>
+                              </div>
+                              <button
+                                className="btn sm icon"
+                                title="刷新披风列表"
+                                disabled={capeLoading || capeBusy}
+                                onClick={() => loadCapes(account.id)}
+                              >
+                                <Icon name="refresh" size={13} className={capeLoading ? 'spin' : ''} />
+                              </button>
+                            </div>
+
+                            {capeError && (
+                              <div className="cape-message error">
+                                <Icon name="alert" size={14} />
+                                <span className="grow">{capeError}</span>
+                                <button
+                                  className="btn sm"
+                                  disabled={capeLoading || capeBusy}
+                                  onClick={() => loadCapes(account.id)}
+                                >
+                                  重试
+                                </button>
+                              </div>
+                            )}
+
+                            {capeLoading ? (
+                              <div className="cape-message">
+                                <Icon name="refresh" size={14} className="spin" />
+                                正在读取正版披风…
+                              </div>
+                            ) : capes.length === 0 && !capeError ? (
+                              <div className="cape-message">
+                                <Icon name="info" size={14} />
+                                这个正版账号还没有可切换的披风。
+                              </div>
+                            ) : null}
+
+                            {!capeLoading && capes.length > 0 && (
+                              <>
+                                <div className="cape-list">
+                                  {capes.map((cape) => {
+                                    const active = cape.state === 'ACTIVE'
+                                    return (
+                                      <button
+                                        key={cape.id}
+                                        className={`cape-item${active ? ' active' : ''}`}
+                                        disabled={capeBusy || active}
+                                        title={active ? '当前使用的披风' : `启用${cape.alias}`}
+                                        onClick={() => doChangeCape(cape.id)}
+                                      >
+                                        <span className="cape-preview">
+                                          <img src={cape.url} alt={`${cape.alias}披风预览`} draggable={false} />
+                                        </span>
+                                        <span className="cape-item-main">
+                                          <span className="cape-item-name">{cape.alias}</span>
+                                          <span className="cape-item-state">
+                                            {active ? '当前使用' : capeBusy ? '正在同步…' : '点击启用'}
+                                          </span>
+                                        </span>
+                                        {active && <Icon name="check" size={14} className="account-item-check" />}
+                                      </button>
+                                    )
+                                  })}
+                                </div>
+                                {activeCape && (
+                                  <div className="row">
+                                    <button className="btn sm" disabled={capeBusy} onClick={() => doChangeCape()}>
+                                      {capeBusy ? (
+                                        <Icon name="refresh" size={13} className="spin" />
+                                      ) : (
+                                        <Icon name="x" size={13} />
+                                      )}
+                                      {capeBusy ? '正在同步…' : '隐藏当前披风'}
+                                    </button>
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
                       </>
                     )}
-                  </>
-                )}
-              </>
+              </div>
             )}
 
             <div className="account-note">

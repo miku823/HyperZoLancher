@@ -22,7 +22,7 @@ const GROUPS: Array<{ title: string; items: DrawerItem[] }> = [
       { key: 'versions', label: '版本管理', desc: '安装、配置与隔离游戏版本', icon: 'layers', tone: 'violet', page: 'versions' },
       { key: 'mods', label: '模组管理', desc: '启用、禁用与检测模组更新', icon: 'puzzle', tone: 'green', page: 'mods' },
       { key: 'resources', label: '资源中心', desc: '搜索并下载模组、光影与整合包', icon: 'sparkles', tone: 'pink', page: 'resources' },
-      { key: 'saves', label: '存档管理', desc: '查看世界并一键备份', icon: 'cube', tone: 'amber', page: 'saves' },
+      { key: 'saves', label: '存档与实例', desc: '世界备份与完整实例迁移', icon: 'cube', tone: 'amber', page: 'saves' },
       { key: 'multiplayer', label: '联机', desc: '樱花穿透隧道与远程地址', icon: 'link', tone: 'blue', page: 'multiplayer' },
     ],
   },

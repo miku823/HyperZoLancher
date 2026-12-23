@@ -4,6 +4,7 @@ import { downloadFile } from './download'
 import { netFetch } from './http'
 import type {
   DownloadProgress,
+  ResourceDependencyRef,
   ResourceFile,
   ResourceHit,
   ResourceSearchResult,
@@ -55,14 +56,22 @@ function mapHit(h: RawHit): ResourceHit {
   }
 }
 
+interface RawDependency {
+  version_id?: string | null
+  project_id?: string | null
+  dependency_type: ResourceDependencyRef['type']
+}
+
 interface RawVersion {
   id: string
+  project_id?: string
   name: string
   version_number: string
   game_versions: string[]
   loaders: string[]
   downloads: number
   date_published: string
+  dependencies?: RawDependency[]
   files: Array<{
     url: string
     filename: string
@@ -87,7 +96,26 @@ function mapVersion(v: RawVersion): ResourceVersion {
     files,
     datePublished: v.date_published,
     downloads: v.downloads || 0,
+    dependencies: (v.dependencies || []).map((d) => ({
+      projectId: d.project_id || '',
+      versionId: d.version_id || undefined,
+      type: d.dependency_type,
+    })),
   }
+}
+
+/** 获取 Modrinth 项目的规范 ID 与标题 */
+export async function fetchResourceProject(projectId: string): Promise<{ id: string; title: string }> {
+  const project = await api<{ id: string; title: string }>(`${API}/project/${encodeURIComponent(projectId)}`)
+  return { id: project.id || projectId, title: project.title || projectId }
+}
+
+/** 按版本 ID 获取单个 Modrinth 版本及其项目 ID */
+export async function fetchResourceVersion(
+  versionId: string,
+): Promise<{ projectId: string; version: ResourceVersion }> {
+  const raw = await api<RawVersion>(`${API}/version/${encodeURIComponent(versionId)}`)
+  return { projectId: raw.project_id || '', version: mapVersion(raw) }
 }
 
 /** 在 Modrinth 搜索资源（模组 / 光影 / 材质包 / 整合包） */

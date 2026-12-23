@@ -4,10 +4,12 @@ import { APP_DIR, ensureDir } from './paths'
 import { loadConfig } from './config'
 import { getAccount, upsertAccount } from './accounts'
 import { loginWithMicrosoft, refreshMicrosoftToken } from './auth/microsoft'
-import type { Account, SkinInfo } from '../../src/shared/types'
+import type { Account, CapeInfo, SkinInfo } from '../../src/shared/types'
 
 const UA = 'HyperZoLauncher/1.0'
-const MOJANG_SKIN_URL = 'https://api.minecraftservices.com/minecraft/profile/skins'
+const MOJANG_PROFILE_URL = 'https://api.minecraftservices.com/minecraft/profile'
+const MOJANG_SKIN_URL = `${MOJANG_PROFILE_URL}/skins`
+const MOJANG_CAPE_URL = `${MOJANG_PROFILE_URL}/capes/active`
 
 const cacheDir = () => ensureDir(path.join(APP_DIR, 'skin-cache'))
 const localDir = () => ensureDir(path.join(APP_DIR, 'offline-avatars'))
@@ -34,15 +36,20 @@ function localAvatarFiles(uuid: string): string[] {
   }
 }
 
+function localFileVariant(file: string): 'classic' | 'slim' {
+  return path.basename(file).toLowerCase().includes('.slim.') ? 'slim' : 'classic'
+}
+
 /** 离线账号本地皮肤文件，供本地皮肤服务在游戏内使用 */
 export function offlineSkinFile(uuid: string): { file: string; variant: 'classic' | 'slim' } | null {
   const files = localAvatarFiles(uuid)
   const png = files.find((f) => f.toLowerCase().endsWith('.png'))
   if (!png) return null
-  return { file: png, variant: 'classic' }
+  return { file: png, variant: localFileVariant(png) }
 }
 
-function readLocalAvatar(uuid: string): SkinInfo | null {  const files = localAvatarFiles(uuid)
+function readLocalAvatar(uuid: string): SkinInfo | null {
+  const files = localAvatarFiles(uuid)
   if (!files.length) return null
   const file = files[0]
   const ext = path.extname(file).slice(1).toLowerCase()
@@ -50,7 +57,7 @@ function readLocalAvatar(uuid: string): SkinInfo | null {  const files = localAv
     return {
       accountId: '',
       dataUrl: `data:${IMAGE_MIME[ext] || 'image/png'};base64,${fs.readFileSync(file).toString('base64')}`,
-      variant: 'classic',
+      variant: localFileVariant(file),
       source: 'local',
       fetchedAt: fs.statSync(file).mtimeMs,
     }
@@ -69,8 +76,12 @@ function clearLocalAvatar(uuid: string) {
   }
 }
 
-/** 上传本地图片作为离线账号头像（仅保存在本机） */
-export async function uploadOfflineAvatar(accountId: string, filePath: string): Promise<SkinInfo> {
+/** 上传本地图片作为离线账号皮肤（仅保存在本机） */
+export async function uploadOfflineAvatar(
+  accountId: string,
+  filePath: string,
+  variant: 'classic' | 'slim',
+): Promise<SkinInfo> {
   const acc = getAccount(accountId)
   if (!acc) throw new Error('账号不存在，请先创建离线账号。')
   if (acc.type !== 'offline') throw new Error('该账号不是离线账号，请使用在线皮肤上传。')
@@ -85,7 +96,23 @@ export async function uploadOfflineAvatar(accountId: string, filePath: string): 
   }
 
   clearLocalAvatar(acc.uuid)
-  fs.writeFileSync(path.join(localDir(), `${uuidKey(acc.uuid)}.${ext}`), buf)
+  fs.writeFileSync(path.join(localDir(), `${uuidKey(acc.uuid)}.${variant}.${ext}`), buf)
+  return getSkin(accountId, true)
+}
+
+/** 修改已有离线皮肤的手臂模型，无需重新选择图片 */
+export async function setOfflineSkinVariant(
+  accountId: string,
+  variant: 'classic' | 'slim',
+): Promise<SkinInfo> {
+  const acc = getAccount(accountId)
+  if (!acc) throw new Error('账号不存在，请先创建离线账号。')
+  if (acc.type !== 'offline') throw new Error('只有离线账号支持直接修改本地皮肤模型。')
+  const file = localAvatarFiles(acc.uuid)[0]
+  if (!file) return emptySkin(accountId, variant)
+  const ext = path.extname(file).slice(1).toLowerCase()
+  const target = path.join(localDir(), `${uuidKey(acc.uuid)}.${variant}.${ext}`)
+  if (file !== target) fs.renameSync(file, target)
   return getSkin(accountId, true)
 }
 
@@ -361,4 +388,67 @@ export async function resetSkin(accountId: string): Promise<SkinInfo> {
 
   clearCache(acc.uuid)
   return getSkin(accountId, true)
+}
+
+function requireMicrosoftAccount(accountId: string): Account {
+  const acc = getAccount(accountId)
+  if (!acc) throw new Error('账号不存在，请重新登录。')
+  if (acc.type !== 'microsoft') throw new Error('只有微软正版账号支持更改官方披风。')
+  return acc
+}
+
+async function fetchCapes(acc: Account): Promise<CapeInfo[]> {
+  const token = await ensureMcToken(acc)
+  const res = await fetch(MOJANG_PROFILE_URL, {
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'User-Agent': UA },
+  })
+  if (!res.ok) throw new Error(`获取披风列表失败：${await errorText(res)}`)
+  const profile: any = await res.json().catch(() => null)
+  const list = Array.isArray(profile?.capes) ? profile.capes : []
+  return list
+    .filter((cape: any) => typeof cape?.id === 'string' && typeof cape?.url === 'string')
+    .map((cape: any) => ({
+      id: cape.id,
+      state: cape.state === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE',
+      url: cape.url,
+      alias: typeof cape.alias === 'string' && cape.alias ? cape.alias : '未命名披风',
+    }))
+}
+
+/** 获取正版账号已拥有的披风及当前启用状态 */
+export async function getCapes(accountId: string): Promise<CapeInfo[]> {
+  return fetchCapes(requireMicrosoftAccount(accountId))
+}
+
+/** 启用账号已拥有的指定披风，并返回官方最新状态 */
+export async function activateCape(accountId: string, capeId: string): Promise<CapeInfo[]> {
+  const acc = requireMicrosoftAccount(accountId)
+  if (!capeId) throw new Error('请选择要启用的披风。')
+  const token = await ensureMcToken(acc)
+  const res = await fetch(MOJANG_CAPE_URL, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'User-Agent': UA,
+    },
+    body: JSON.stringify({ capeId }),
+  })
+  if (!res.ok) throw new Error(`切换披风失败：${await errorText(res)}`)
+  clearCache(acc.uuid)
+  return getCapes(accountId)
+}
+
+/** 隐藏当前披风，并返回官方最新状态 */
+export async function hideCape(accountId: string): Promise<CapeInfo[]> {
+  const acc = requireMicrosoftAccount(accountId)
+  const token = await ensureMcToken(acc)
+  const res = await fetch(MOJANG_CAPE_URL, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'User-Agent': UA },
+  })
+  if (!res.ok) throw new Error(`隐藏披风失败：${await errorText(res)}`)
+  clearCache(acc.uuid)
+  return getCapes(accountId)
 }

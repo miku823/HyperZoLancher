@@ -51,6 +51,8 @@ interface State {
   javaScanning: boolean
   /** 最近一次异常退出的诊断结果 */
   crash: CrashReport | null
+  /** 递增后主页启动体检会重新检查 */
+  healthTick: number
   toasts: ToastItem[]
 
   init: () => Promise<void>
@@ -98,6 +100,7 @@ export const useStore = create<State>((set, get) => ({
   gameRunning: false,
   javaScanning: false,
   crash: null,
+  healthTick: 0,
   toasts: [],
 
   init: async () => {
@@ -306,6 +309,8 @@ export const useStore = create<State>((set, get) => ({
             percent: 100,
           },
         })
+        // 启动失败若来自体检，回到主页并让启动体检重新检查
+        if (res.health) set({ page: 'home', healthTick: get().healthTick + 1 })
         get().toast(res.message, 'error')
       }
     } catch (err) {

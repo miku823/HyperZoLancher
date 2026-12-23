@@ -21,7 +21,7 @@ import {
 import { checkRules } from './rules'
 import { log } from './log'
 import { netFetch } from './http'
-import { CancelledError, throwIfCancelled } from './cancel'
+import { CancelledError, isJobPaused, throwIfCancelled, waitIfPaused } from './cancel'
 import type {
   DownloadProgress,
   DownloadStage,
@@ -98,9 +98,12 @@ export async function downloadFile(
   ensureDir(path.dirname(dest))
   let lastErr: unknown
   for (let i = 0; i <= retries; i++) {
-    throwIfCancelled(signal)
+    await waitIfPaused(signal)
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const timer = setTimeout(() => {
+      // 暂停期间不计为网络超时，恢复后由后续重试继续保护连接
+      if (!isJobPaused(signal)) controller.abort()
+    }, timeoutMs)
     // 用户点击取消时立即中断本次请求
     const onAbort = () => controller.abort()
     signal?.addEventListener('abort', onAbort)
@@ -121,15 +124,21 @@ export async function downloadFile(
         let lastEmit = 0
         const startedAt = Date.now()
         const counter = new Transform({
-          transform(chunk: Buffer, _enc, cb) {
-            done += chunk.length
-            const now = Date.now()
-            if (onBytes && (now - lastEmit > 150 || (total > 0 && done >= total))) {
-              lastEmit = now
-              const speed = done / Math.max(0.2, (now - startedAt) / 1000)
-              onBytes(done, total, speed)
+          async transform(chunk: Buffer, _enc, cb) {
+            try {
+              // Transform 背压会停止消费响应体，暂停期间不会有新字节写入文件
+              await waitIfPaused(signal)
+              done += chunk.length
+              const now = Date.now()
+              if (onBytes && (now - lastEmit > 150 || (total > 0 && done >= total))) {
+                lastEmit = now
+                const speed = done / Math.max(0.2, (now - startedAt) / 1000)
+                onBytes(done, total, speed)
+              }
+              cb(null, chunk)
+            } catch (err) {
+              cb(err as Error)
             }
-            cb(null, chunk)
           },
         })
         await pipeline(Readable.fromWeb(body as any), counter, fs.createWriteStream(dest))
@@ -209,6 +218,7 @@ async function runPool(
       }
       const i = index++
       if (i >= tasks.length) break
+      await waitIfPaused(signal)
       const task = tasks[i]
       try {
         if (!fs.existsSync(task.dest)) {

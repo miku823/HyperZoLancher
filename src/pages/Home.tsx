@@ -2,9 +2,9 @@ import { useMemo, useState } from 'react'
 import { Icon } from '../components/icons'
 import { AccountAvatar } from '../components/SkinAvatar'
 import { FeatureDrawer } from '../components/FeatureDrawer'
+import { HealthPanel } from '../components/HealthPanel'
 import { VersionPicker } from '../components/VersionPicker'
 import { useStore } from '../store/useStore'
-import { LOADER_LABEL } from '../utils/format'
 
 export function Home() {
   const config = useStore((s) => s.config)
@@ -47,14 +47,6 @@ export function Home() {
     return javas[0] || null
   }, [javas, config.versionJava, config.javaPath, config.selectedVersion, version])
 
-  const versionText = version
-    ? version.coreVersion && version.coreVersion !== version.id
-      ? `${version.id}（核心 ${version.coreVersion}）`
-      : version.id
-    : '未选择版本'
-
-  const loaderText = version ? LOADER_LABEL[version.loader] : '—'
-
   /** 运行中再次点击改为「确认结束」，避免误触 */
   function onLaunchClick() {
     if (!version || launching) return
@@ -93,14 +85,20 @@ export function Home() {
             <Icon name={gameRunning ? 'power' : 'play'} size={22} filled={!gameRunning} />
           </div>
           <div className="launch-title">游戏启动</div>
-          {/* 当前版本单独用一层遮罩块展示 */}
+          {/* 当前版本：与启动按钮同款的主色遮罩块 */}
           <div className="version-current">
             <div className="version-current-name">
               {config.selectedVersion || '未选择版本'}
             </div>
-            <div className="version-current-meta">
-              {version ? `${version.coreVersion || version.id} · ${loaderText}` : '尚未安装任何版本'}
-              {activeJava ? ` · Java ${activeJava.major}` : ''}
+            <div className="version-tags">
+              <span className="version-tag">
+                <Icon name="cube" size={12} />
+                {version ? version.coreVersion || version.id : '核心未知'}
+              </span>
+              <span className="version-tag">
+                <Icon name="java" size={12} />
+                {activeJava ? `Java ${activeJava.major}` : 'Java 未检测'}
+              </span>
             </div>
           </div>
           <button
@@ -173,6 +171,8 @@ export function Home() {
               </div>
             </div>
           )}
+
+          <HealthPanel />
 
           <div className="home-side-bottom">
             <button className="home-card logs-card" data-tone="violet" onClick={() => setPage('logs')} title="查看启动输出与错误">
