@@ -1068,7 +1068,7 @@ export function Settings() {
                 on={config.autoDownloadUpdates}
                 onChange={(v) => saveConfig({ autoDownloadUpdates: v })}
               />
-              <span className="field-desc">发现新版本后自动下载，退出启动器时自动安装</span>
+              <span className="field-desc">发现新版本后自动下载，退出启动器后自动替换并启动新版本</span>
             </Field>
             <Field label="检查更新">
               <button

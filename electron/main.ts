@@ -1538,10 +1538,11 @@ function registerIpc() {
   ipcMain.handle('download:cancelAll', () => cancelAllDownloadTasks())
   ipcMain.handle('download:clearFinished', () => clearFinishedDownloadTasks())
 
-  /** 检查启动器更新（GitHub Releases，支持稳定 / 测试通道） */
+  /** 检查启动器更新（GitHub Releases，支持稳定 / 测试通道）；手动检查绕过缓存 */
   ipcMain.handle('launcher:checkUpdate', async () => {
-    const res = await checkLauncherUpdate()
+    const res = await checkLauncherUpdate({ force: true })
     if (res.update) log('info', `启动器可更新至 ${res.update.version}`)
+    else if (!res.ok) log('warn', `检查启动器更新失败：${res.message}`)
     return res
   })
 

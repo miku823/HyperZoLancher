@@ -21,12 +21,23 @@ import type {
  * 便携版运行时外层 exe 无法改名，改为退出后由脚本完成替换；
  * 其他情况下先重命名旧文件备份，复制失败立即还原。
  * 更新成功后保留备份，可在设置页回滚到上一版本。
+ *
+ * 参考 PCL 的更新设计：
+ * - 版本比较使用「数字段 + 预发布后缀」，正式版始终高于同号预发布；
+ * - 检查与下载都按「直连 → 上次成功的镜像 → 内置镜像列表」依次兜底；
+ * - 所有入口共用一个检查函数，并发请求合并、自动检查结果短期缓存。
  */
 
 const UA = 'HyperZoLauncher-Updater (Minecraft Launcher)'
-/** 国内网络直连 GitHub 失败时使用内置镜像，仍保留 HTTPS 证书校验 */
-const DEFAULT_GITHUB_MIRROR = 'https://gh-proxy.com/'
-/** 上次检查更新时成功的通道，下载更新包时优先复用 */
+/** 内置 GitHub 加速镜像：直连失败或限流时依次尝试，仍保留 HTTPS 证书校验 */
+const DEFAULT_GITHUB_MIRRORS = [
+  'https://gh-proxy.com/',
+  'https://ghfast.top/',
+  'https://ghproxy.net/',
+]
+/** 自动检查的缓存有效期：避免启动检查、定时检查与手动检查连续请求 GitHub */
+const CHECK_CACHE_MS = 10 * 60 * 1000
+/** 上次检查或下载成功的镜像前缀，重启后从 update 目录恢复 */
 let preferredGithubMirror = ''
 
 /**
@@ -63,18 +74,69 @@ function writeUpdateLog(text: string) {
   }
 }
 
-/** 用户配置的加速前缀，未填写时用内置镜像 */
-function mirrorPrefix(): string {
-  const raw = String(loadConfig().updateMirror || '').trim()
-  if (/^https?:\/\/\S+$/i.test(raw)) return raw.endsWith('/') ? raw : `${raw}/`
-  return DEFAULT_GITHUB_MIRROR
+function mirrorStateFile(): string {
+  return path.join(updateDir(), 'mirror.json')
 }
 
-/** 直连优先；直连失败后自动尝试镜像。已成功过镜像时优先使用镜像 */
-function githubRequestUrls(url: string): string[] {
-  if (!/^https:\/\/(?:api\.)?github\.com\//i.test(url)) return [url]
-  const mirrorUrl = `${mirrorPrefix()}${url}`
-  return preferredGithubMirror ? [mirrorUrl, url] : [url, mirrorUrl]
+/** 记住本次成功的镜像；直连成功时清空偏好，下次仍从直连开始 */
+function rememberMirror(prefix: string): void {
+  if (prefix === preferredGithubMirror) return
+  preferredGithubMirror = prefix
+  try {
+    if (!prefix) fs.rmSync(mirrorStateFile(), { force: true })
+    else {
+      fs.writeFileSync(
+        mirrorStateFile(),
+        JSON.stringify({ prefix, time: Date.now() }, null, 2),
+        'utf8',
+      )
+    }
+  } catch {
+    /* 记忆失败不影响更新流程 */
+  }
+}
+
+function readMirrorState(): string {
+  try {
+    const raw = JSON.parse(fs.readFileSync(mirrorStateFile(), 'utf8')) as { prefix?: string }
+    return typeof raw?.prefix === 'string' ? raw.prefix : ''
+  } catch {
+    return ''
+  }
+}
+
+/** 自定义加速前缀优先，其次是内置镜像列表，去重并补齐结尾斜杠 */
+function mirrorPrefixes(): string[] {
+  const custom = String(loadConfig().updateMirror || '').trim()
+  const list: string[] = []
+  if (/^https?:\/\/\S+$/i.test(custom)) list.push(custom.endsWith('/') ? custom : `${custom}/`)
+  for (const mirror of DEFAULT_GITHUB_MIRRORS) {
+    if (!list.includes(mirror)) list.push(mirror)
+  }
+  return list
+}
+
+interface RequestTarget {
+  url: string
+  /** 使用的镜像前缀，空字符串表示直连 */
+  mirror: string
+}
+
+/**
+ * GitHub 地址的候选请求顺序：上次成功的镜像 → 直连 → 其余镜像。
+ * 非 GitHub 地址（例如自定义资源站）不做改写。
+ */
+function githubRequestTargets(url: string): RequestTarget[] {
+  if (!/^https:\/\/(?:api\.|objects\.)?github\.com\//i.test(url)) return [{ url, mirror: '' }]
+  const mirrors = mirrorPrefixes()
+  const preferred = mirrors.includes(preferredGithubMirror) ? preferredGithubMirror : ''
+  const targets: RequestTarget[] = []
+  if (preferred) targets.push({ url: `${preferred}${url}`, mirror: preferred })
+  targets.push({ url, mirror: '' })
+  for (const prefix of mirrors) {
+    if (prefix !== preferred) targets.push({ url: `${prefix}${url}`, mirror: prefix })
+  }
+  return targets
 }
 
 /** 请求 GitHub JSON，并限制连接与读取总耗时，避免直连失败时长期卡住 */
@@ -118,32 +180,63 @@ interface GithubRelease {
   assets?: GithubAsset[]
 }
 
-/** 版本号分段，缺失段按 0 处理：1.0.10 > 1.0.9 */
-function versionParts(v: string): number[] {
-  return v
-    .replace(/^v/i, '')
-    .trim()
-    .split(/[.\-+_ ]/)
+/**
+ * 解析版本号：数字段 + 预发布标识。
+ * 支持 `1.7.1`、`v1.7.1`、`1.7.1-beta.2`、`1.7.1+build` 等写法，
+ * 与 PCL 的「显示版本 + 构建类型」模型对应：正式版高于同号预发布。
+ */
+function parseVersion(value: string): { parts: number[]; pre: Array<number | string> } {
+  const clean = String(value || '').replace(/^v/i, '').trim()
+  const [main, ...rest] = clean.split('+')[0].split('-')
+  const parts = main
+    .split(/[._ ]/)
     .map((s) => parseInt(s, 10))
     .map((n) => (Number.isFinite(n) ? n : 0))
+  const pre: Array<number | string> = []
+  for (const chunk of rest.join('-').split(/[._-]/)) {
+    if (!chunk) continue
+    const n = parseInt(chunk, 10)
+    // 纯数字标识按数字比较，含字母的按字典序，数字段低于字母段
+    pre.push(Number.isFinite(n) && String(n) === chunk ? n : chunk.toLowerCase())
+  }
+  return { parts, pre }
 }
 
-/** a 大于 b 返回正数，相等返回 0 */
+/** a 大于 b 返回正数，相等返回 0；正式版高于同号预发布（1.7.1 > 1.7.1-beta） */
 export function compareVersion(a: string, b: string): number {
-  const pa = versionParts(a)
-  const pb = versionParts(b)
-  const len = Math.max(pa.length, pb.length)
+  const va = parseVersion(a)
+  const vb = parseVersion(b)
+  // 主版本固定比较 4 段，与 PCL 的 4 段版本号保持一致
+  const len = Math.max(va.parts.length, vb.parts.length, 4)
   for (let i = 0; i < len; i++) {
-    const d = (pa[i] || 0) - (pb[i] || 0)
+    const d = (va.parts[i] || 0) - (vb.parts[i] || 0)
     if (d !== 0) return d
+  }
+  if (!va.pre.length && !vb.pre.length) return 0
+  if (!va.pre.length) return 1
+  if (!vb.pre.length) return -1
+  const preLen = Math.max(va.pre.length, vb.pre.length)
+  for (let i = 0; i < preLen; i++) {
+    const x = va.pre[i]
+    const y = vb.pre[i]
+    if (x === undefined) return -1
+    if (y === undefined) return 1
+    if (typeof x === 'number' && typeof y === 'number') {
+      if (x !== y) return x - y
+    } else if (typeof x === 'string' && typeof y === 'string') {
+      if (x !== y) return x < y ? -1 : 1
+    } else {
+      return typeof x === 'number' ? -1 : 1
+    }
   }
   return 0
 }
 
-/** 从 Release 标签或标题里取出可比较的版本号 */
+/** 从 Release 标签或标题里取出完整版本号，保留预发布后缀 */
 function releaseVersion(rel: GithubRelease): string {
   const raw = String(rel.tag_name || rel.name || '').trim()
-  return raw.match(/\d+(?:\.\d+)+/)?.[0] || raw.replace(/^v/i, '')
+  const m = raw.match(/v?(\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.\-_]+)?)/)
+  return m ? m[1] : raw.replace(/^v/i, '')
 }
 
 /** 从发布附件里挑选便携版安装包 */
@@ -166,45 +259,53 @@ function assetSha256(asset: GithubAsset | undefined): string {
   return m ? m[1].toLowerCase() : ''
 }
 
+/** 把 HTTP 状态转成可读原因，403 通常是 GitHub 接口限流 */
+function statusError(status: number): string {
+  if (status === 403) return 'GitHub 接口限流或访问受限'
+  if (status === 429) return '请求过于频繁'
+  if (status >= 500) return `GitHub 服务异常（HTTP ${status}）`
+  return `HTTP ${status}`
+}
+
 /** 请求发布列表；列表接口失败时用 latest 兜底，保证稳定通道仍能检查 */
 async function fetchReleases(repo: string): Promise<{ list: GithubRelease[]; error: string }> {
   const listUrl = `https://api.github.com/repos/${repo}/releases?per_page=30`
   let lastError = ''
-  const urls = githubRequestUrls(listUrl)
-  for (let j = 0; j < urls.length; j++) {
+  const targets = githubRequestTargets(listUrl)
+  for (let j = 0; j < targets.length; j++) {
     try {
-      const result = await fetchGithubJson<GithubRelease[]>(urls[j], j === 0 ? 12000 : 30000)
+      const result = await fetchGithubJson<GithubRelease[]>(targets[j].url, j === 0 ? 12000 : 20000)
       if (result.status === 404) return { list: [], error: `仓库 ${repo} 还没有已发布的 Release` }
       if (result.status !== 200) {
-        lastError = `HTTP ${result.status}`
+        lastError = statusError(result.status)
         continue
       }
-      preferredGithubMirror = urls[j] === listUrl ? '' : mirrorPrefix()
+      rememberMirror(targets[j].mirror)
       return { list: Array.isArray(result.data) ? result.data : [], error: '' }
     } catch (err) {
       lastError = errorText(err)
-      log('warn', `GitHub 发布列表请求失败（${urls[j]}）：${lastError}`)
+      log('warn', `GitHub 发布列表请求失败（${targets[j].url}）：${lastError}`)
     }
   }
 
   // 列表接口失败时退回 latest，至少能检查稳定通道的最新版本
   const latestUrl = `https://api.github.com/repos/${repo}/releases/latest`
-  const latestUrls = githubRequestUrls(latestUrl)
-  for (let j = 0; j < latestUrls.length; j++) {
+  const latestTargets = githubRequestTargets(latestUrl)
+  for (let j = 0; j < latestTargets.length; j++) {
     try {
-      const result = await fetchGithubJson<GithubRelease>(latestUrls[j], j === 0 ? 12000 : 30000)
+      const result = await fetchGithubJson<GithubRelease>(latestTargets[j].url, j === 0 ? 12000 : 20000)
       if (result.status === 404) {
         return { list: [], error: `仓库 ${repo} 还没有正式发布的版本` }
       }
       if (result.status !== 200) {
-        lastError = `HTTP ${result.status}`
+        lastError = statusError(result.status)
         continue
       }
-      preferredGithubMirror = latestUrls[j] === latestUrl ? '' : mirrorPrefix()
+      rememberMirror(latestTargets[j].mirror)
       return { list: result.data ? [result.data] : [], error: '' }
     } catch (err) {
       lastError = errorText(err)
-      log('warn', `GitHub 最新版本请求失败（${latestUrls[j]}）：${lastError}`)
+      log('warn', `GitHub 最新版本请求失败（${latestTargets[j].url}）：${lastError}`)
     }
   }
   return { list: [], error: lastError }
@@ -243,11 +344,74 @@ export interface UpdateCheckResult {
   update?: LauncherUpdate
 }
 
-/** 检查内置 GitHub 仓库的 Releases 是否有新版本 */
-export async function checkLauncherUpdate(): Promise<UpdateCheckResult> {
+function checkCacheFile(): string {
+  return path.join(updateDir(), 'check-cache.json')
+}
+
+interface CheckCacheRecord {
+  time: number
+  channel: 'stable' | 'beta'
+  result: UpdateCheckResult
+}
+
+function readCheckCache(): CheckCacheRecord | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(checkCacheFile(), 'utf8')) as CheckCacheRecord
+    if (!raw || typeof raw.time !== 'number' || !raw.result) return null
+    return raw
+  } catch {
+    return null
+  }
+}
+
+function writeCheckCache(channel: 'stable' | 'beta', result: UpdateCheckResult): void {
+  try {
+    const record: CheckCacheRecord = { time: Date.now(), channel, result }
+    fs.writeFileSync(checkCacheFile(), JSON.stringify(record), 'utf8')
+  } catch {
+    /* 缓存写入失败不影响检查 */
+  }
+}
+
+/** 缓存里的 skipped 可能已过期，返回前按当前配置重新计算 */
+function refreshSkipped(result: UpdateCheckResult): UpdateCheckResult {
+  if (!result.update) return result
+  const skipped = loadConfig().skippedLauncherVersion === result.update.version
+  return { ...result, update: { ...result.update, skipped } }
+}
+
+let inFlightCheck: Promise<UpdateCheckResult> | null = null
+
+/**
+ * 统一的检查入口：并发请求合并，自动检查 10 分钟内复用缓存。
+ * 手动检查传 force 绕过缓存，与 PCL 中所有入口共用一个「检查更新」实现一致。
+ */
+export async function checkLauncherUpdate(
+  opts: { force?: boolean } = {},
+): Promise<UpdateCheckResult> {
+  const channel = updateChannel()
+  if (!opts.force) {
+    const cached = readCheckCache()
+    if (cached && cached.channel === channel && Date.now() - cached.time < CHECK_CACHE_MS) {
+      return refreshSkipped(cached.result)
+    }
+  }
+  if (inFlightCheck) return inFlightCheck
+  inFlightCheck = performUpdateCheck(channel)
+    .then((result) => {
+      if (result.ok) writeCheckCache(channel, result)
+      return result
+    })
+    .finally(() => {
+      inFlightCheck = null
+    })
+  return inFlightCheck
+}
+
+/** 实际请求 GitHub Releases 并比较版本 */
+async function performUpdateCheck(channel: 'stable' | 'beta'): Promise<UpdateCheckResult> {
   const repo = LAUNCHER_UPDATE_REPO
   const current = app.getVersion()
-  const channel = updateChannel()
 
   const { list, error } = await fetchReleases(repo)
   if (!list.length) {
@@ -352,14 +516,14 @@ export async function downloadUpdate(
   const safeName = (assetName || 'HyperZoLauncher-update.exe').replace(/[\\/:*?"<>|]/g, '_')
   const dest = path.join(dir, safeName)
   const incoming = `${dest}.incoming`
-  const requestUrls = githubRequestUrls(assetUrl)
+  const targets = githubRequestTargets(assetUrl)
   let lastError = ''
-  for (const requestUrl of requestUrls) {
-    const usingMirror = requestUrl !== assetUrl
+  for (const target of targets) {
+    const usingMirror = !!target.mirror
     try {
       if (fs.existsSync(dest)) fs.rmSync(dest, { force: true })
       await downloadFile(
-        requestUrl,
+        target.url,
         incoming,
         2,
         600000,
@@ -377,7 +541,7 @@ export async function downloadUpdate(
           }),
         signal,
       )
-      preferredGithubMirror = usingMirror ? mirrorPrefix() : ''
+      rememberMirror(target.mirror)
       if (!isValidPortableExe(incoming)) throw new Error('更新包不是完整的 Windows 程序')
       // 发布方提供校验值时校验完整性，防止镜像或代理返回被篡改、截断的文件
       const actual = sha256File(incoming)
@@ -399,11 +563,12 @@ export async function downloadUpdate(
       }
       if (signal?.aborted) throw err
       lastError = errorText(err)
-      log('warn', `更新包下载通道失败（${requestUrl}）：${lastError}`)
+      log('warn', `更新包下载通道失败（${target.url}）：${lastError}`)
     }
   }
   writeUpdateLog(`更新包下载失败：${lastError || '未知错误'}`)
-  throw new Error(`更新包下载失败（已尝试直连和镜像加速）：${lastError || '未知错误'}`)
+  const tried = targets.length > 1 ? `已尝试直连与 ${targets.length - 1} 个加速地址` : '已尝试直连'
+  throw new Error(`更新包下载失败（${tried}）：${lastError || '未知错误'}`)
 }
 
 interface PendingRecord extends PendingLauncherUpdate {
@@ -458,6 +623,8 @@ interface UpdateState {
   backup: string
   installedAt: number
   lastError?: string
+  /** 已安排退出后替换，尚未确认完成 */
+  applying?: boolean
 }
 
 function readState(): UpdateState | null {
@@ -479,10 +646,6 @@ function writeState(state: UpdateState | null): void {
   }
 }
 
-function psQuote(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`
-}
-
 /** 便携版外壳会一直占用 exe，运行期间无法改名 */
 function isPortableBuild(): boolean {
   return !!process.env.PORTABLE_EXECUTABLE_FILE
@@ -493,63 +656,63 @@ function isLockError(err: unknown): boolean {
 }
 
 /**
- * 退出后替换：便携版运行时外层 exe 被占用，直接改名一定失败。
- * 这里写一份 PowerShell 脚本并在后台启动，脚本反复尝试改名，
- * 待启动器完全退出、文件解锁后完成替换，按需重新启动新版本。
+ * 退出后替换：便携版外壳会一直占用 exe，运行期间无法改名。
+ * 生成一份 cmd 批处理并在后台启动，反复尝试改名；待启动器与便携版外壳
+ * 完全退出、文件解锁后写入新版本，校验大小后删除旧版本与更新包，并自动
+ * 启动新版本。使用批处理而不是 PowerShell：不依赖执行策略，也不容易被
+ * 安全软件拦截脚本执行。
  */
-function scheduleReplaceAfterExit(args: {
-  target: string
-  backup: string
-  source: string
-  relaunch: boolean
-}): void {
-  const scriptPath = path.join(updateDir(), `apply-${Date.now()}.ps1`)
+function scheduleReplaceAfterExit(args: { target: string; backup: string; source: string }): void {
+  const dir = updateDir()
+  const scriptPath = path.join(dir, `apply-${Date.now()}.bat`)
+  const logPath = path.join(dir, 'apply.log')
   const lines = [
-    "$ErrorActionPreference = 'SilentlyContinue'",
-    `$target = ${psQuote(args.target)}`,
-    `$backup = ${psQuote(args.backup)}`,
-    `$source = ${psQuote(args.source)}`,
-    'Remove-Item -LiteralPath $backup -Force',
-    // 目标已被上一轮脚本移走时直接进入复制，避免空等
-    '$moved = -not (Test-Path -LiteralPath $target)',
-    'if (-not $moved) {',
-    '  for ($i = 0; $i -lt 120; $i++) {',
-    '    try {',
-    '      Move-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop',
-    '      $moved = $true',
-    '      break',
-    '    } catch { Start-Sleep -Milliseconds 500 }',
-    '  }',
-    '}',
-    'if (-not $moved) { exit 1 }',
-    '$expect = (Get-Item -LiteralPath $source).Length',
-    'try {',
-    '  Copy-Item -LiteralPath $source -Destination $target -Force -ErrorAction Stop',
-    '  if ((Get-Item -LiteralPath $target).Length -ne $expect) { throw "incomplete" }',
-    '} catch {',
-    '  Move-Item -LiteralPath $backup -Destination $target -Force',
-    '  exit 2',
-    '}',
-    'Remove-Item -LiteralPath $source -Force',
-    args.relaunch ? 'Start-Process -FilePath $target' : '',
-    'Remove-Item -LiteralPath $PSCommandPath -Force',
-    'exit 0',
-  ].filter(Boolean)
-  fs.writeFileSync(scriptPath, `\ufeff${lines.join('\r\n')}`, 'utf-8')
-  const child = spawn(
-    'powershell.exe',
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-WindowStyle',
-      'Hidden',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
-      scriptPath,
-    ],
-    { detached: true, stdio: 'ignore', windowsHide: true },
-  )
+    '@chcp 65001 >nul',
+    '@echo off',
+    'setlocal',
+    `set "TARGET=${args.target}"`,
+    `set "BACKUP=${args.backup}"`,
+    `set "SOURCE=${args.source}"`,
+    `set "LOG=${logPath}"`,
+    'call :log "开始替换启动器文件"',
+    // 清理上次遗留的旧版本文件，避免改名目标被占用
+    'del /f /q "%BACKUP%" >nul 2>&1',
+    // 目标已被上一次脚本移走时直接进入写入，避免空等
+    'if not exist "%TARGET%" goto replace',
+    // 启动器与便携版外壳退出前文件被占用，定时重试直到解锁
+    'for /l %%i in (1,1,60) do (',
+    '  move /y "%TARGET%" "%BACKUP%" >nul 2>&1 && goto replace',
+    '  ping -n 2 127.0.0.1 >nul',
+    ')',
+    'call :log "等待超时：旧版本文件仍被占用"',
+    'exit /b 1',
+    ':replace',
+    'call :log "旧版本已移走，开始写入新版本"',
+    'copy /y "%SOURCE%" "%TARGET%" >nul 2>&1 || goto failed',
+    'for %%A in ("%TARGET%") do set "SIZE_NEW=%%~zA"',
+    'for %%A in ("%SOURCE%") do set "SIZE_SRC=%%~zA"',
+    'if not "%SIZE_NEW%"=="%SIZE_SRC%" goto failed',
+    // 更新成功后删除旧版本（.old）与更新包
+    'del /f /q "%BACKUP%" >nul 2>&1',
+    'del /f /q "%SOURCE%" >nul 2>&1',
+    'call :log "更新完成，启动新版本"',
+    'start "" "%TARGET%"',
+    'exit /b 0',
+    ':failed',
+    'call :log "写入失败，恢复旧版本"',
+    'move /y "%BACKUP%" "%TARGET%" >nul 2>&1',
+    'exit /b 2',
+    ':log',
+    '>>"%LOG%" echo [%date% %time%] %~1',
+    'exit /b 0',
+  ]
+  fs.writeFileSync(scriptPath, lines.join('\r\n'), 'utf8')
+  const child = spawn('cmd.exe', ['/d', '/c', scriptPath], {
+    cwd: dir,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  })
   child.unref()
 }
 
@@ -566,7 +729,6 @@ function deferredApply(
       target,
       backup: `${target}.old`,
       source: pending.file,
-      relaunch,
     })
   } catch (err) {
     const message = `无法启动退出后的更新任务：${(err as Error).message}`
@@ -579,16 +741,14 @@ function deferredApply(
     backupVersion: from,
     backup: `${target}.old`,
     installedAt: Date.now(),
+    applying: true,
   })
-  clearPendingUpdate()
   writeUpdateLog(`已安排在退出后更新 ${from} → ${version}（便携版运行期间文件被占用）`)
-  log('info', `启动器更新已安排：退出后替换为 ${version}${relaunch ? ' 并自动重启' : ''}`)
-  if (relaunch) setTimeout(() => app.quit(), 600)
+  log('info', `启动器更新已安排：退出后替换为 ${version} 并自动启动新版本`)
+  if (relaunch) setTimeout(() => app.quit(), 800)
   return {
     ok: true,
-    message: relaunch
-      ? '更新将在启动器退出后完成并自动重启'
-      : '更新将在启动器退出后生效，下次启动即为新版本',
+    message: '更新包已就绪，启动器退出后自动替换并启动新版本',
   }
 }
 
@@ -603,18 +763,23 @@ function deferredRollback(
       target,
       backup: `${target}.rollback`,
       source: backupFile,
-      relaunch: true,
     })
   } catch (err) {
     const message = `无法启动退出后的回滚任务：${(err as Error).message}`
     writeUpdateLog(`回滚失败：${message}`)
     return { ok: false, message }
   }
-  writeState(null)
+  writeState({
+    current: targetVersion,
+    backupVersion: '',
+    backup: '',
+    installedAt: Date.now(),
+    applying: true,
+  })
   writeUpdateLog(`已安排在退出后回滚到 ${targetVersion}`)
-  log('info', `启动器回滚已安排：退出后恢复 ${targetVersion} 并自动重启`)
-  setTimeout(() => app.quit(), 600)
-  return { ok: true, message: '回滚将在启动器退出后完成并自动重启' }
+  log('info', `启动器回滚已安排：退出后恢复 ${targetVersion} 并自动启动`)
+  setTimeout(() => app.quit(), 800)
+  return { ok: true, message: '回滚将在启动器退出后完成并自动启动' }
 }
 
 /** 当前运行的真实 exe：便携版外壳会额外提供 PORTABLE_EXECUTABLE_FILE */
@@ -695,8 +860,8 @@ function directReplace(target: string, newExe: string): string {
 }
 
 /**
- * 安装已下载的更新。默认会重启启动器；
- * 退出时自动安装（relaunch=false）只替换文件，下次启动即为新版本。
+ * 安装已下载的更新。便携版会交给退出后的批处理脚本：替换文件、
+ * 删除旧版本并自动启动新版本；非便携版直接替换，relaunch 为 true 时重启。
  */
 export function applyPendingUpdate(opts: { relaunch?: boolean } = {}): {
   ok: boolean
@@ -706,6 +871,10 @@ export function applyPendingUpdate(opts: { relaunch?: boolean } = {}): {
   if (!app.isPackaged) return { ok: false, message: '开发模式下不支持自动更新，请直接使用新版本源码' }
   const pending = readPendingUpdate()
   if (!pending) return { ok: false, message: '没有已下载的更新包，请先下载' }
+  // 已在退出后替换流程中：重复点击或退出流程不再重复安排
+  if (readState()?.applying) {
+    return { ok: true, message: '更新已安排，启动器退出后自动替换并启动新版本' }
+  }
   if (!fs.existsSync(pending.file) || !isValidPortableExe(pending.file)) {
     clearPendingUpdate()
     return { ok: false, message: '更新包已失效，请重新下载' }
@@ -733,10 +902,16 @@ export function applyPendingUpdate(opts: { relaunch?: boolean } = {}): {
 
   try {
     const backup = directReplace(target, pending.file)
+    // 更新成功后删除旧版本文件，不再保留 .old 备份
+    try {
+      fs.rmSync(backup, { force: true })
+    } catch {
+      /* 旧文件被占用时保留，下次启动时清理 */
+    }
     writeState({
       current: pending.version || from,
       backupVersion: from,
-      backup,
+      backup: '',
       installedAt: Date.now(),
     })
     clearPendingUpdate()
@@ -745,7 +920,7 @@ export function applyPendingUpdate(opts: { relaunch?: boolean } = {}): {
     } catch {
       /* 更新包清理失败不影响更新 */
     }
-    writeUpdateLog(`已更新 ${from} → ${pending.version || '新版本'}，旧版本备份：${backup}`)
+    writeUpdateLog(`已更新 ${from} → ${pending.version || '新版本'}，旧版本文件已删除`)
   } catch (err) {
     // 文件被占用时改走退出后替换，避免把「更新失败」抛给用户
     if (isLockError(err)) return deferredApply(target, pending, from, relaunch)
@@ -769,7 +944,7 @@ export function applyPendingUpdate(opts: { relaunch?: boolean } = {}): {
   return { ok: true, message: `已更新到 ${pending.version}${relaunch ? '，正在重启' : '，下次启动生效'}` }
 }
 
-/** 退出启动器时安装已下载的更新：替换文件但不重新启动 */
+/** 退出启动器时安装已下载的更新：便携版由替换脚本完成后自动启动新版本 */
 export function installPendingUpdateOnQuit(): { ok: boolean; message: string } {
   const pending = readPendingUpdate()
   if (!pending) return { ok: false, message: '' }
@@ -865,10 +1040,31 @@ export function initUpdateState(): void {
   } catch {
     return
   }
+  // 恢复上次成功使用的镜像，避免每次启动都重新探测直连
+  preferredGithubMirror = readMirrorState()
   writeUpdateLog(`启动器 ${app.getVersion()} 启动，更新目录：${updateDir()}`)
   const pending = readPendingUpdate()
   if (pending && !fs.existsSync(pending.file)) clearPendingUpdate()
-  const state = readState()
+  // 退出后替换的结果确认：替换脚本会把新版本写成当前版本，版本号一致才算成功
+  let state = readState()
+  if (state && state.applying) {
+    if (state.current === app.getVersion()) {
+      writeUpdateLog(`退出后更新已完成：${state.current}`)
+      writeState({ ...state, applying: false, backup: '' })
+      state = { ...state, applying: false, backup: '' }
+    } else {
+      const message = '更新未完成：启动器退出后未能替换文件，请重新下载更新包'
+      writeUpdateLog(`退出后更新未完成：当前仍为 ${app.getVersion()}，目标 ${state.current}`)
+      writeState({
+        current: app.getVersion(),
+        backupVersion: state.backupVersion,
+        backup: '',
+        installedAt: Date.now(),
+        lastError: message,
+      })
+      state = null
+    }
+  }
   if (state) {
     if (state.current !== app.getVersion() && state.backupVersion !== app.getVersion()) {
       // 记录与当前版本无关（例如手动替换过文件），清理失效记录
@@ -890,10 +1086,20 @@ export function initUpdateState(): void {
       /* 忽略 */
     }
   }
+  // 替换成功但删除失败的旧版本文件，在下次启动时补删；
+  // 仍被回滚记录引用时保留，避免破坏「回滚到上一版本」
+  try {
+    const staleBackup = `${target}.old`
+    const referenced =
+      !!state?.backup && path.resolve(state.backup).toLowerCase() === path.resolve(staleBackup).toLowerCase()
+    if (!referenced && fs.existsSync(staleBackup)) fs.rmSync(staleBackup, { force: true })
+  } catch {
+    /* 被占用时保留 */
+  }
   // 清理未执行完的退出后替换脚本
   try {
     for (const name of fs.readdirSync(updateDir())) {
-      if (/^apply-\d+\.ps1$/i.test(name)) fs.rmSync(path.join(updateDir(), name), { force: true })
+      if (/^apply-\d+\.(ps1|bat)$/i.test(name)) fs.rmSync(path.join(updateDir(), name), { force: true })
     }
   } catch {
     /* 忽略 */
