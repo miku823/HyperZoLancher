@@ -648,6 +648,24 @@ export function Settings() {
             </div>
           </Section>
 
+          <Section title="系统集成" icon="power">
+            <Field label="关闭到托盘">
+              <Switch on={config.closeToTray} onChange={(v) => saveConfig({ closeToTray: v })} />
+            </Field>
+            <div className="field-desc">
+              开启后点击关闭按钮只会隐藏窗口，启动器继续在托盘运行，可从托盘菜单重新打开、启动游戏、查看下载任务或退出。
+            </div>
+            <Field label="系统通知">
+              <Switch
+                on={config.showNotifications}
+                onChange={(v) => saveConfig({ showNotifications: v })}
+              />
+            </Field>
+            <div className="field-desc">
+              下载完成、发现启动器新版本时在系统通知中心提示；关闭后只保留启动器内的提示。
+            </div>
+          </Section>
+
           <Section title="下载设置" icon="download">
             <Field label="下载源">
               <select
@@ -1023,9 +1041,6 @@ export function Settings() {
           </Section>
 
           <Section title="启动器信息与更新" icon="refresh">
-            <div className="field-desc">
-              通过内置 GitHub Releases 源检查新版本；更新包校验 SHA256 后直接替换当前程序，不再调用后台脚本，桌面快捷方式保持不变。
-            </div>
             <Field label="更新通道">
               <select
                 className="input"

@@ -3,8 +3,9 @@ import os from 'node:os'
 import path from 'node:path'
 import AdmZip from 'adm-zip'
 import { app } from 'electron'
-import { APP_DIR, ensureDir } from './paths'
+import { APP_DIR, ensureDir, versionsDir } from './paths'
 import { getLogFile, log } from './log'
+import { readUpdateLog } from './update'
 import type { CrashFinding, CrashReport, LauncherConfig } from '../../src/shared/types'
 
 /**
@@ -156,10 +157,40 @@ export function diagnose(opts: {
   }
 }
 
-/** 导出诊断包：启动器日志 + 游戏日志 + 崩溃报告 + 系统与配置摘要 */
+/** 列出目录下的文件名，读不到时返回空数组 */
+function listFiles(dir: string): string[] {
+  try {
+    return fs
+      .readdirSync(dir)
+      .filter((f) => fs.statSync(path.join(dir, f)).isFile())
+      .sort()
+  } catch {
+    return []
+  }
+}
+
+/** 配置脱敏：只保留排查所需字段，密钥与授权信息不出包 */
+function redactConfig(config: LauncherConfig): string {
+  const safe: Record<string, unknown> = {
+    ...config,
+    curseforgeApiKey: config.curseforgeApiKey ? '已填写（已隐藏）' : '',
+    sakuraToken: config.sakuraToken ? '已填写（已隐藏）' : '',
+    proxyUrl: config.proxyUrl ? '已填写（已隐藏）' : '',
+    currentAccountId: config.currentAccountId ? '已设置（已隐藏）' : '',
+  }
+  return JSON.stringify(safe, null, 2)
+}
+
+/** 导出诊断包：启动器日志 + 更新日志 + 游戏日志 + 崩溃报告 + 配置脱敏与实例清单 */
 export function exportBundle(
-  report: CrashReport,
-  ctx: { gameDir: string; config: LauncherConfig; javas: Array<{ version: string; major: number; vendor: string; path: string }> },
+  report: CrashReport | undefined,
+  ctx: {
+    gameDir: string
+    config: LauncherConfig
+    javas: Array<{ version: string; major: number; vendor: string; path: string }>
+    /** 当前选中的实例，缺省用配置里的 selectedVersion */
+    versionId?: string
+  },
 ): { ok: boolean; message: string; file?: string } {
   try {
     const dir = ensureDir(path.join(APP_DIR, 'diagnostics'))
@@ -170,44 +201,83 @@ export function exportBundle(
     )}${pad(d.getMinutes())}${pad(d.getSeconds())}.zip`
     const file = path.join(dir, name)
     const zip = new AdmZip()
+    const versionId = ctx.versionId || report?.versionId || ctx.config.selectedVersion
 
     const launcherLog = getLogFile()
     if (fs.existsSync(launcherLog)) zip.addLocalFile(launcherLog, '', 'launcher.log')
-    if (report.logFile && fs.existsSync(report.logFile)) {
+    const updateLog = readUpdateLog(400)
+    if (updateLog.trim()) zip.addFile('update.log', Buffer.from(updateLog, 'utf-8'))
+
+    const gameLog = path.join(ctx.gameDir, 'logs', 'latest.log')
+    if (fs.existsSync(gameLog)) zip.addLocalFile(gameLog, '', 'game-latest.log')
+    else if (report?.logFile && fs.existsSync(report.logFile)) {
       zip.addLocalFile(report.logFile, '', 'game-latest.log')
     }
-    if (report.crashFile && fs.existsSync(report.crashFile)) {
-      zip.addLocalFile(report.crashFile, '', 'crash-report.txt')
-    }
+    const crashFile = report?.crashFile
+    if (crashFile && fs.existsSync(crashFile)) zip.addLocalFile(crashFile, '', 'crash-report.txt')
 
     const system = [
       `启动器版本: ${app.getVersion()}`,
+      `诊断时间: ${d.toLocaleString('zh-CN')}`,
       `系统: ${os.type()} ${os.release()} (${process.arch})`,
       `CPU: ${os.cpus()[0]?.model || '未知'} × ${os.cpus().length}`,
       `内存: ${Math.round(os.totalmem() / 1024 / 1024)} MB（可用 ${Math.round(os.freemem() / 1024 / 1024)} MB）`,
       `游戏目录: ${ctx.gameDir}`,
-      `所选版本: ${ctx.config.selectedVersion}`,
+      `所选版本: ${versionId || '（未选择）'}`,
       `内存上限: ${ctx.config.memoryMB} MB`,
       `版本隔离: ${ctx.config.versionIsolation ? '开启' : '关闭'}`,
       `下载源: ${ctx.config.downloadSource}`,
-      `代理: ${ctx.config.proxyMode}${ctx.config.proxyUrl ? ` (${ctx.config.proxyUrl})` : ''}`,
+      `代理: ${ctx.config.proxyMode}${ctx.config.proxyUrl ? ' (已隐藏)' : ''}`,
       '已检测到 Java:',
       ...ctx.javas.map((j) => `  - Java ${j.major} ${j.vendor} ${j.version} @ ${j.path}`),
     ].join('\n')
-
-    const summary = [
-      `诊断时间: ${new Date(report.time).toLocaleString('zh-CN')}`,
-      `版本: ${report.versionId}`,
-      `退出码: ${report.exitCode ?? '未知'}`,
-      '',
-      '结论:',
-      ...report.findings.map(
-        (f) => `- [${f.level}] ${f.title}\n  证据: ${f.detail || '（无）'}\n  建议: ${f.suggestion}`,
-      ),
-    ].join('\n')
-
     zip.addFile('system.txt', Buffer.from(system, 'utf-8'))
-    zip.addFile('summary.txt', Buffer.from(summary, 'utf-8'))
+    zip.addFile('config.json', Buffer.from(redactConfig(ctx.config), 'utf-8'))
+
+    // 实例与模组清单：便于判断是否缺少前置或版本不匹配
+    const versionRoot = versionsDir(ctx.gameDir)
+    const instances = fs.existsSync(versionRoot)
+      ? fs
+          .readdirSync(versionRoot)
+          .filter((f) => fs.statSync(path.join(versionRoot, f)).isDirectory())
+          .sort()
+      : []
+    const mods: string[] = []
+    for (const dir of [path.join(ctx.gameDir, 'mods'), ...instances.map((id) => path.join(versionRoot, id, 'mods'))]) {
+      const files = listFiles(dir)
+      if (!files.length) continue
+      mods.push(`# ${dir}（${files.length} 个文件）`, ...files)
+    }
+    zip.addFile(
+      'instances.txt',
+      Buffer.from(
+        [
+          `实例目录: ${versionRoot}`,
+          `实例数量: ${instances.length}`,
+          ...instances.map((id) => `- ${id}`),
+        ].join('\n'),
+        'utf-8',
+      ),
+    )
+    zip.addFile(
+      'mods.txt',
+      Buffer.from(mods.length ? mods.join('\n') : '未找到任何模组文件。', 'utf-8'),
+    )
+
+    if (report) {
+      const summary = [
+        `诊断时间: ${new Date(report.time).toLocaleString('zh-CN')}`,
+        `版本: ${report.versionId}`,
+        `退出码: ${report.exitCode ?? '未知'}`,
+        '',
+        '结论:',
+        ...report.findings.map(
+          (f) => `- [${f.level}] ${f.title}\n  证据: ${f.detail || '（无）'}\n  建议: ${f.suggestion}`,
+        ),
+      ].join('\n')
+      zip.addFile('summary.txt', Buffer.from(summary, 'utf-8'))
+    }
+
     zip.writeZip(file)
     log('info', `已导出诊断包：${file}`)
     return { ok: true, message: '诊断包已导出', file }

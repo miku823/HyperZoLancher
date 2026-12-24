@@ -46,11 +46,11 @@ export function Logs() {
     void refreshUpdate()
   }, [])
 
-  async function exportBundle() {
-    if (!crash) return
+  async function exportBundle(withCrash = true) {
+    if (withCrash && !crash) return
     setExporting(true)
     try {
-      const res = await window.api.crash.exportBundle(crash)
+      const res = await window.api.crash.exportBundle(withCrash ? crash : null)
       if (res.ok) {
         toast('诊断包已导出到启动器数据目录的 diagnostics 文件夹', 'success')
       } else {
@@ -81,6 +81,15 @@ export function Logs() {
           <button className="btn sm" onClick={() => window.api.log.openFolder()}>
             <Icon name="folder" size={13} />
             日志目录
+          </button>
+          <button
+            className="btn sm"
+            title="启动器日志、更新日志、游戏日志、配置脱敏与实例清单"
+            disabled={exporting}
+            onClick={() => void exportBundle(false)}
+          >
+            <Icon name="download" size={13} className={exporting ? 'spin' : undefined} />
+            导出诊断包
           </button>
           <button className="btn sm danger" onClick={clearLogs}>
             <Icon name="trash" size={13} />

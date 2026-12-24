@@ -37,6 +37,13 @@ export function DownloadCenter() {
     return window.api.download.onChange(setTasks)
   }, [])
 
+  // 托盘菜单「查看任务」在本页挂载时直接展开任务列表
+  useEffect(() => {
+    const open = () => setOpen(true)
+    window.addEventListener('launcher:openTasks', open)
+    return () => window.removeEventListener('launcher:openTasks', open)
+  }, [])
+
   const active = tasks.filter((task) => task.status === 'running' || task.status === 'paused')
   const queued = tasks.filter((task) => task.status === 'queued')
   const failed = tasks.filter((task) => task.status === 'failed')

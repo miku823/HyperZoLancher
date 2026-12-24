@@ -94,8 +94,11 @@ import { exportInstancePackage, importInstancePackage } from './core/instancePac
 import { checkSaveHealth } from './core/saveHealth'
 import { scanDiskUsage, cleanDisk, formatSize } from './core/diskUsage'
 import { diagnose, exportBundle } from './core/crash'
+import { createTray, destroyTray, isTrayReady } from './core/tray'
+import { notify } from './core/notify'
 import { log, setLogSink } from './core/log'
 import type {
+  CrashReport,
   DownloadProgress,
   HealthCheckId,
   LaunchProgress,
@@ -119,6 +122,12 @@ let lastExitCode: number | null = null
 let autoDownloadRunning = false
 /** 定时检查启动器更新的计时器 */
 let updateCheckTimer: ReturnType<typeof setInterval> | null = null
+/** 正在退出：此时关闭窗口不再隐藏到托盘 */
+let isQuitting = false
+/** 已完成下载任务的上一轮状态，用于只对「刚完成」的任务发通知 */
+let lastTaskStatus = new Map<string, string>()
+/** 已通知过的启动器更新版本，避免定时检查重复弹窗 */
+let notifiedUpdateVersion = ''
 
 // 捕获主进程异常，写入日志并尽量保持启动器运行，避免点击登录时直接退出
 process.on('uncaughtException', (err) => {
@@ -166,9 +175,33 @@ function createWindow() {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
   }
 
+  // 点击关闭：开启「关闭到托盘」时隐藏窗口，托盘菜单可重新打开
+  mainWindow.on('close', (event) => {
+    if (isQuitting || !loadConfig().closeToTray || !isTrayReady()) return
+    event.preventDefault()
+    mainWindow?.hide()
+  })
+
   mainWindow.on('closed', () => {
     mainWindow = null
   })
+}
+
+/** 显示并聚焦主窗口，窗口已销毁时重新创建 */
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    return
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+/** 托盘菜单动作：显示窗口后通知渲染进程启动游戏或打开下载任务 */
+function sendTrayAction(action: 'launch' | 'tasks') {
+  showMainWindow()
+  mainWindow?.webContents.send('launcher:trayAction', action)
 }
 
 function sendProgress(p: DownloadProgress) {
@@ -361,6 +394,11 @@ async function silentLauncherUpdateCheck(): Promise<void> {
     if (!skipped && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('launcher:updateAvailable', update)
     }
+    // 同一版本只在首次发现时发系统通知，避免定时检查反复打扰
+    if (!skipped && notifiedUpdateVersion !== update.version) {
+      notifiedUpdateVersion = update.version
+      notify('发现启动器新版本', `新版本 ${update.version} 可在「设置 → 启动器信息与更新」中安装`)
+    }
     if (!cfg.autoDownloadUpdates || skipped || !update.assetUrl || autoDownloadRunning) return
     const staged = readPendingUpdate()
     if (staged?.version === update.version) return
@@ -396,6 +434,7 @@ async function silentLauncherUpdateCheck(): Promise<void> {
           version: update.version,
           message: result.message,
         })
+        notify('启动器更新已下载', `新版本 ${update.version} 将在退出启动器时自动安装`)
       }
     } finally {
       autoDownloadRunning = false
@@ -1970,11 +2009,16 @@ function registerIpc() {
     return diagnose({ gameDir: base, versionId: version, exitCode: lastExitCode })
   })
 
-  ipcMain.handle('crash:export', async (_e, report, gameDir?: string) => {
-    if (!report) return { ok: false, message: '没有可导出的诊断结果' }
-    const base = gameDir ? resolveGameDir(gameDir) : effectiveGameDirFor(report.versionId)
+  ipcMain.handle('crash:export', async (_e, report?: CrashReport | null, gameDir?: string) => {
+    const version = report?.versionId || loadConfig().selectedVersion
+    const base = gameDir ? resolveGameDir(gameDir) : effectiveGameDirFor(version)
     const javas = await detectJava()
-    return exportBundle(report, { gameDir: base, config: loadConfig(), javas })
+    return exportBundle(report ?? undefined, {
+      gameDir: base,
+      config: loadConfig(),
+      javas,
+      versionId: version,
+    })
   })
 
   ipcMain.handle('dialog:pickJava', async () => {
@@ -2016,11 +2060,19 @@ setLogSink((level, text) => {
 })
 setDownloadTaskSink((tasks) => {
   mainWindow?.webContents.send('download:tasks', tasks)
+  // 下载完成时发系统通知；只针对本轮刚完成的任务，恢复的历史记录不提示
+  for (const task of tasks) {
+    if (task.status !== 'completed') continue
+    const prev = lastTaskStatus.get(task.id)
+    if (prev && prev !== 'completed') notify('下载完成', task.title)
+  }
+  lastTaskStatus = new Map(tasks.map((task) => [task.id, task.status]))
 })
 // 启动时恢复上次的任务记录：未完成的任务会标记为失败并提示重新发起
 loadPersistedDownloadTasks()
 
 app.on('before-quit', () => {
+  isQuitting = true
   flushDownloadTaskHistory()
   // 退出前恢复安全模式禁用的模组，避免下次启动缺少 Mod
   exitSafeMode()
@@ -2059,6 +2111,7 @@ if (!gotLock) {
   app.on('second-instance', () => {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
       mainWindow.focus()
     }
   })
@@ -2076,6 +2129,16 @@ if (!gotLock) {
       log('warn', `无法创建 tools 目录：${(err as Error).message}`)
     }
     createWindow()
+    // 托盘常驻：关闭到托盘、启动游戏与查看任务都从托盘菜单进入
+    createTray({
+      show: showMainWindow,
+      launch: () => sendTrayAction('launch'),
+      tasks: () => sendTrayAction('tasks'),
+      quit: () => {
+        isQuitting = true
+        app.quit()
+      },
+    })
     log('info', 'PlainCraft 启动器已就绪')
 
     // 清理上次更新遗留文件，并按配置的间隔定时检查更新
@@ -2096,6 +2159,7 @@ if (!gotLock) {
   app.on('will-quit', () => {
     stopWindowWatch?.()
     stopWindowWatch = null
+    destroyTray()
     stopSkinServer()
     void stopAllSakura()
     if (updateCheckTimer) {

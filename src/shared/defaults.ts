@@ -27,6 +27,8 @@ export const DEFAULT_CONFIG: LauncherConfig = {
   gameDir: '',
   versionJava: {},
   keepLauncherOpen: false,
+  closeToTray: false,
+  showNotifications: true,
   showGameLog: true,
   versionIsolation: false,
   currentAccountId: '',

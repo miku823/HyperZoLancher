@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { spawn } from 'node:child_process'
 import { app } from 'electron'
 import { ensureDir, launcherRootDir } from './paths'
 import { downloadFile } from './download'
@@ -16,9 +17,10 @@ import type {
 } from '../../src/shared/types'
 
 /**
- * 启动器更新：通过 GitHub Releases 检查版本，校验 SHA256 后直接替换当前 exe。
- * 替换前先把旧文件重命名为 `.old` 备份，复制失败时立即还原；
- * 更新成功时保留备份，可在设置页回滚到上一版本。
+ * 启动器更新：通过 GitHub Releases 检查版本，校验 SHA256 后替换当前 exe。
+ * 便携版运行时外层 exe 无法改名，改为退出后由脚本完成替换；
+ * 其他情况下先重命名旧文件备份，复制失败立即还原。
+ * 更新成功后保留备份，可在设置页回滚到上一版本。
  */
 
 const UA = 'HyperZoLauncher-Updater (Minecraft Launcher)'
@@ -477,6 +479,144 @@ function writeState(state: UpdateState | null): void {
   }
 }
 
+function psQuote(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`
+}
+
+/** 便携版外壳会一直占用 exe，运行期间无法改名 */
+function isPortableBuild(): boolean {
+  return !!process.env.PORTABLE_EXECUTABLE_FILE
+}
+
+function isLockError(err: unknown): boolean {
+  return /\b(EBUSY|EPERM|EACCES|UNKNOWN)\b/.test((err as Error).message || '')
+}
+
+/**
+ * 退出后替换：便携版运行时外层 exe 被占用，直接改名一定失败。
+ * 这里写一份 PowerShell 脚本并在后台启动，脚本反复尝试改名，
+ * 待启动器完全退出、文件解锁后完成替换，按需重新启动新版本。
+ */
+function scheduleReplaceAfterExit(args: {
+  target: string
+  backup: string
+  source: string
+  relaunch: boolean
+}): void {
+  const scriptPath = path.join(updateDir(), `apply-${Date.now()}.ps1`)
+  const lines = [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    `$target = ${psQuote(args.target)}`,
+    `$backup = ${psQuote(args.backup)}`,
+    `$source = ${psQuote(args.source)}`,
+    'Remove-Item -LiteralPath $backup -Force',
+    // 目标已被上一轮脚本移走时直接进入复制，避免空等
+    '$moved = -not (Test-Path -LiteralPath $target)',
+    'if (-not $moved) {',
+    '  for ($i = 0; $i -lt 120; $i++) {',
+    '    try {',
+    '      Move-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop',
+    '      $moved = $true',
+    '      break',
+    '    } catch { Start-Sleep -Milliseconds 500 }',
+    '  }',
+    '}',
+    'if (-not $moved) { exit 1 }',
+    '$expect = (Get-Item -LiteralPath $source).Length',
+    'try {',
+    '  Copy-Item -LiteralPath $source -Destination $target -Force -ErrorAction Stop',
+    '  if ((Get-Item -LiteralPath $target).Length -ne $expect) { throw "incomplete" }',
+    '} catch {',
+    '  Move-Item -LiteralPath $backup -Destination $target -Force',
+    '  exit 2',
+    '}',
+    'Remove-Item -LiteralPath $source -Force',
+    args.relaunch ? 'Start-Process -FilePath $target' : '',
+    'Remove-Item -LiteralPath $PSCommandPath -Force',
+    'exit 0',
+  ].filter(Boolean)
+  fs.writeFileSync(scriptPath, `\ufeff${lines.join('\r\n')}`, 'utf-8')
+  const child = spawn(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-WindowStyle',
+      'Hidden',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      scriptPath,
+    ],
+    { detached: true, stdio: 'ignore', windowsHide: true },
+  )
+  child.unref()
+}
+
+/** 安排退出后安装，返回给界面的提示 */
+function deferredApply(
+  target: string,
+  pending: PendingRecord,
+  from: string,
+  relaunch: boolean,
+): { ok: boolean; message: string } {
+  const version = pending.version || from
+  try {
+    scheduleReplaceAfterExit({
+      target,
+      backup: `${target}.old`,
+      source: pending.file,
+      relaunch,
+    })
+  } catch (err) {
+    const message = `无法启动退出后的更新任务：${(err as Error).message}`
+    writeUpdateLog(`更新失败：${message}`)
+    log('error', `启动器更新失败：${message}`)
+    return { ok: false, message }
+  }
+  writeState({
+    current: version,
+    backupVersion: from,
+    backup: `${target}.old`,
+    installedAt: Date.now(),
+  })
+  clearPendingUpdate()
+  writeUpdateLog(`已安排在退出后更新 ${from} → ${version}（便携版运行期间文件被占用）`)
+  log('info', `启动器更新已安排：退出后替换为 ${version}${relaunch ? ' 并自动重启' : ''}`)
+  if (relaunch) setTimeout(() => app.quit(), 600)
+  return {
+    ok: true,
+    message: relaunch
+      ? '更新将在启动器退出后完成并自动重启'
+      : '更新将在启动器退出后生效，下次启动即为新版本',
+  }
+}
+
+/** 安排退出后回滚，返回给界面的提示 */
+function deferredRollback(
+  target: string,
+  backupFile: string,
+  targetVersion: string,
+): { ok: boolean; message: string } {
+  try {
+    scheduleReplaceAfterExit({
+      target,
+      backup: `${target}.rollback`,
+      source: backupFile,
+      relaunch: true,
+    })
+  } catch (err) {
+    const message = `无法启动退出后的回滚任务：${(err as Error).message}`
+    writeUpdateLog(`回滚失败：${message}`)
+    return { ok: false, message }
+  }
+  writeState(null)
+  writeUpdateLog(`已安排在退出后回滚到 ${targetVersion}`)
+  log('info', `启动器回滚已安排：退出后恢复 ${targetVersion} 并自动重启`)
+  setTimeout(() => app.quit(), 600)
+  return { ok: true, message: '回滚将在启动器退出后完成并自动重启' }
+}
+
 /** 当前运行的真实 exe：便携版外壳会额外提供 PORTABLE_EXECUTABLE_FILE */
 function currentExeFile(): string {
   return process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
@@ -587,6 +727,10 @@ export function applyPendingUpdate(opts: { relaunch?: boolean } = {}): {
   const target = currentExeFile()
   if (!fs.existsSync(target)) return { ok: false, message: '找不到当前启动器文件，无法自动替换' }
   const from = app.getVersion()
+  const relaunch = opts.relaunch !== false
+  // 便携版运行时外层 exe 被占用，直接改名必然失败，交给退出后的脚本处理
+  if (isPortableBuild()) return deferredApply(target, pending, from, relaunch)
+
   try {
     const backup = directReplace(target, pending.file)
     writeState({
@@ -603,6 +747,8 @@ export function applyPendingUpdate(opts: { relaunch?: boolean } = {}): {
     }
     writeUpdateLog(`已更新 ${from} → ${pending.version || '新版本'}，旧版本备份：${backup}`)
   } catch (err) {
+    // 文件被占用时改走退出后替换，避免把「更新失败」抛给用户
+    if (isLockError(err)) return deferredApply(target, pending, from, relaunch)
     const message = (err as Error).message
     // 保留上次成功更新的回滚记录，只追加失败原因
     const previous = readState()
@@ -615,12 +761,12 @@ export function applyPendingUpdate(opts: { relaunch?: boolean } = {}): {
     return { ok: false, message }
   }
 
-  if (opts.relaunch !== false) {
+  if (relaunch) {
     log('info', `启动器已更新到 ${pending.version}，正在重启`)
     app.relaunch({ execPath: target, args: process.argv.slice(1) })
     setTimeout(() => app.exit(0), 800)
   }
-  return { ok: true, message: `已更新到 ${pending.version}${opts.relaunch === false ? '，下次启动生效' : '，正在重启'}` }
+  return { ok: true, message: `已更新到 ${pending.version}${relaunch ? '，正在重启' : '，下次启动生效'}` }
 }
 
 /** 退出启动器时安装已下载的更新：替换文件但不重新启动 */
@@ -649,6 +795,8 @@ export function rollbackToPrevious(): { ok: boolean; message: string } {
   }
 
   const target = currentExeFile()
+  // 便携版运行期间无法改名，交给退出后的脚本完成回滚
+  if (isPortableBuild()) return deferredRollback(target, state.backup, state.backupVersion)
   const discarded = `${target}.rollback`
   const incoming = `${target}.incoming`
   const expectSize = fs.statSync(state.backup).size
@@ -702,6 +850,8 @@ export function rollbackToPrevious(): { ok: boolean; message: string } {
     setTimeout(() => app.exit(0), 800)
     return { ok: true, message: `已回滚到 ${state.backupVersion}，正在重启` }
   } catch (err) {
+    // 文件被占用时同样改为退出后回滚
+    if (isLockError(err)) return deferredRollback(target, state.backup, state.backupVersion)
     const message = (err as Error).message
     writeUpdateLog(`回滚失败：${message}`)
     return { ok: false, message }
@@ -739,6 +889,14 @@ export function initUpdateState(): void {
     } catch {
       /* 忽略 */
     }
+  }
+  // 清理未执行完的退出后替换脚本
+  try {
+    for (const name of fs.readdirSync(updateDir())) {
+      if (/^apply-\d+\.ps1$/i.test(name)) fs.rmSync(path.join(updateDir(), name), { force: true })
+    }
+  } catch {
+    /* 忽略 */
   }
 }
 

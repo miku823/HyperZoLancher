@@ -92,6 +92,10 @@ export interface LauncherConfig {
   versionJava: Record<string, string>
   /** 隐藏启动后不关闭启动器 */
   keepLauncherOpen: boolean
+  /** 点击关闭按钮时隐藏到系统托盘，而不是退出 */
+  closeToTray: boolean
+  /** 下载完成、发现更新等事件弹出系统通知 */
+  showNotifications: boolean
   showGameLog: boolean
   /** 版本隔离：每个版本使用独立的游戏目录（mods/存档/配置互不影响） */
   versionIsolation: boolean

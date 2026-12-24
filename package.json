@@ -1,7 +1,7 @@
 {
   "name": "hyperzo-launcher",
   "productName": "HyperZoLauncher",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "HyperZoLauncher",
   "main": "dist-electron/main.js",
   "author": "HyperZo",
@@ -42,6 +42,12 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      }
     ],
     "win": {
       "target": [

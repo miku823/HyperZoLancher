@@ -14,6 +14,11 @@ const api: LauncherApi = {
     testSource: () => ipcRenderer.invoke('system:testSource'),
     // Electron 32 起 File.path 已移除，拖入文件的真实路径需要由主进程侧工具解析
     filePath: (file: File) => webUtils.getPathForFile(file),
+    onTrayAction: (cb) => {
+      const handler = (_e: unknown, action: Parameters<typeof cb>[0]) => cb(action)
+      ipcRenderer.on('launcher:trayAction', handler)
+      return () => ipcRenderer.removeListener('launcher:trayAction', handler)
+    },
   },
   appearance: {
     pickBackground: () => ipcRenderer.invoke('appearance:pickBackground'),

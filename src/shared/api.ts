@@ -98,6 +98,9 @@ export interface LauncherDownloadArgs {
   notes?: string
 }
 
+/** 托盘菜单动作：启动游戏或打开下载任务中心 */
+export type TrayAction = 'launch' | 'tasks'
+
 export interface LauncherApi {
   config: {
     get(): Promise<LauncherConfig>
@@ -112,6 +115,8 @@ export interface LauncherApi {
     testSource(): Promise<{ source: Source; officialMs: number; bmclapiMs: number }>
     /** 拖入文件的真实磁盘路径（Electron 32+ 需通过 webUtils 获取） */
     filePath(file: File): string
+    /** 托盘菜单动作：启动游戏或打开下载任务 */
+    onTrayAction(cb: (action: TrayAction) => void): () => void
   }
   appearance: {
     /** 选择并复制背景图片，返回新路径与预览图 */
@@ -201,9 +206,9 @@ export interface LauncherApi {
   crash: {
     /** 诊断最近一次启动（或指定版本）的异常退出 */
     diagnose(gameDir?: string, versionId?: string): Promise<CrashReport | null>
-    /** 导出诊断包（启动器日志 + 游戏日志 + 崩溃报告 + 系统信息） */
+    /** 导出诊断包（启动器日志 + 更新日志 + 游戏日志 + 崩溃报告 + 配置脱敏与实例清单） */
     exportBundle(
-      report: CrashReport,
+      report: CrashReport | null,
       gameDir?: string,
     ): Promise<{ ok: boolean; message: string; file?: string }>
     /** 游戏异常退出后自动推送的诊断结果 */

@@ -194,6 +194,16 @@ export default function App() {
         .getState()
         .toast(`游戏异常退出：${first?.title || '已生成诊断'}，可在「日志」页查看`, 'error')
     })
+    // 托盘菜单：启动游戏，或切回主页并打开下载任务
+    const offTray = window.api.system.onTrayAction((action) => {
+      const state = useStore.getState()
+      if (action === 'launch') {
+        void state.launch()
+        return
+      }
+      state.setPage('home')
+      window.dispatchEvent(new Event('launcher:openTasks'))
+    })
     return () => {
       offLog()
       offProgress()
@@ -202,6 +212,7 @@ export default function App() {
       offUpdate()
       offUpdateReady()
       offCrash()
+      offTray()
     }
   }, [])
 
