@@ -1,8 +1,13 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Icon } from '../components/icons'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL, TYPE_LABEL } from '../utils/format'
-import type { LauncherUpdate, LauncherUpdateStatus, ModUpdatePolicy } from '../shared/types'
+import type {
+  LauncherUpdate,
+  LauncherUpdateStatus,
+  ModUpdatePolicy,
+  SharedListRecord,
+} from '../shared/types'
 import { LAUNCHER_UPDATE_REPO } from '../shared/defaults'
 
 const COLORS = ['#0a84ff', '#0078d4', '#7c4dff', '#00a86b', '#ff6b35', '#e91e63', '#0fb5ba', '#5c6bc0']
@@ -92,6 +97,156 @@ function Section({ title, icon, hint, children }: { title: string; icon: string;
       </div>
       {children}
     </div>
+  )
+}
+
+/** 分享码与配置云同步 */
+function ShareCloudSection() {
+  const config = useStore((s) => s.config)
+  const saveConfig = useStore((s) => s.saveConfig)
+  const toast = useStore((s) => s.toast)
+  const [code, setCode] = useState('')
+  const [lists, setLists] = useState<SharedListRecord[]>([])
+  const [busy, setBusy] = useState('')
+
+  const refreshLists = useCallback(async () => {
+    setLists(await window.api.share.lists())
+  }, [])
+
+  useEffect(() => {
+    void refreshLists()
+  }, [refreshLists])
+
+  async function importList() {
+    if (!code.trim()) {
+      toast('请先粘贴分享码', 'info')
+      return
+    }
+    setBusy('import')
+    try {
+      const result = await window.api.share.import(code)
+      toast(result.message, result.ok ? 'success' : 'error')
+      if (result.ok) {
+        setCode('')
+        await refreshLists()
+      }
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function removeList(id: string) {
+    if (await window.api.share.remove(id)) {
+      toast('已删除只读清单', 'success')
+      await refreshLists()
+    }
+  }
+
+  async function upload() {
+    setBusy('upload')
+    try {
+      const result = await window.api.cloud.upload()
+      toast(result.message, result.ok ? 'success' : 'error')
+      if (result.ok) await saveConfig({})
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function download() {
+    const confirmed = window.confirm('从云端下载并应用设置？会覆盖本机的同类设置，账号与密钥不受影响。')
+    if (!confirmed) return
+    setBusy('download')
+    try {
+      const result = await window.api.cloud.download()
+      toast(result.message, result.ok ? 'success' : 'error')
+      if (result.ok) await saveConfig({})
+    } finally {
+      setBusy('')
+    }
+  }
+
+  return (
+    <Section title="分享与云同步" icon="link">
+      <Field label="云同步地址">
+        <input
+          className="input"
+          value={config.cloudSyncUrl}
+          placeholder="https://dav.example.com/hzl/config.json"
+          onChange={(e) => saveConfig({ cloudSyncUrl: e.target.value })}
+        />
+      </Field>
+      <Field label="云同步账号">
+        <input
+          className="input"
+          value={config.cloudSyncUser}
+          placeholder="用户名（可留空）"
+          onChange={(e) => saveConfig({ cloudSyncUser: e.target.value })}
+        />
+        <input
+          className="input"
+          type="password"
+          value={config.cloudSyncPassword}
+          placeholder="密码（可留空）"
+          onChange={(e) => saveConfig({ cloudSyncPassword: e.target.value })}
+        />
+      </Field>
+      <Field label="同步操作">
+        <button className="btn sm" disabled={!!busy} onClick={() => void upload()}>
+          <Icon name="link" size={13} className={busy === 'upload' ? 'spin' : undefined} />
+          上传配置
+        </button>
+        <button className="btn sm" disabled={!!busy} onClick={() => void download()}>
+          <Icon name="download" size={13} className={busy === 'download' ? 'spin' : undefined} />
+          下载并应用
+        </button>
+      </Field>
+      <div className="field-desc">
+        仅同步外观、启动、下载与更新设置及实例清单，不包含账号令牌、API Key 与本机路径。
+        {config.cloudSyncLastAt
+          ? ` 上次同步：${new Date(config.cloudSyncLastAt).toLocaleString('zh-CN')}`
+          : ''}
+      </div>
+
+      <Field label="导入只读清单">
+        <input
+          className="input"
+          value={code}
+          placeholder="粘贴以 HZL1: 开头的分享码"
+          onChange={(e) => setCode(e.target.value)}
+        />
+        <button className="btn sm" disabled={busy === 'import'} onClick={() => void importList()}>
+          <Icon name="file" size={13} />
+          导入
+        </button>
+      </Field>
+      <div className="field-desc" style={{ marginBottom: lists.length ? 8 : 0 }}>
+        实例工具「分享清单」生成的分享码可在这里导入；导入后只读保存，不会改动当前实例。
+      </div>
+      {lists.length > 0 && (
+        <div className="list">
+          {lists.map((item) => (
+            <div key={item.id} className="row-card" style={{ padding: '8px 12px' }}>
+              <div className="row-main">
+                <div className="row-name">
+                  {item.versionId || '未知实例'} · {item.kind === 'mods' ? 'Mod 清单' : '实例清单'}
+                </div>
+                <div className="row-meta">
+                  <span>
+                    {item.mods.length} 个模组
+                    {item.mcVersion ? ` · ${item.mcVersion}` : ''}
+                    {item.loader ? ` · ${item.loader}` : ''}
+                  </span>
+                </div>
+              </div>
+              <button className="btn sm danger" onClick={() => void removeList(item.id)}>
+                删除
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </Section>
   )
 }
 
@@ -665,6 +820,8 @@ export function Settings() {
               下载完成、发现启动器新版本时在系统通知中心提示；关闭后只保留启动器内的提示。
             </div>
           </Section>
+
+          <ShareCloudSection />
 
           <Section title="下载设置" icon="download">
             <Field label="下载源">

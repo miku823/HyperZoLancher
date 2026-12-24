@@ -93,6 +93,8 @@ import { upgradeModpack } from './core/modpackUpgrade'
 import { exportInstancePackage, importInstancePackage } from './core/instancePackage'
 import { checkSaveHealth } from './core/saveHealth'
 import { scanDiskUsage, cleanDisk, formatSize } from './core/diskUsage'
+import { generateShareCode, importShareCode, listSharedLists, removeSharedList } from './core/shareCode'
+import { uploadConfig, downloadConfig } from './core/cloudSync'
 import { diagnose, exportBundle } from './core/crash'
 import { createTray, destroyTray, isTrayReady } from './core/tray'
 import { notify } from './core/notify'
@@ -1964,6 +1966,18 @@ function registerIpc() {
       return cleanDisk({ rootDir, kinds: allowed, keepBackups })
     },
   )
+
+  // ---- 分享码与云同步 ----
+  ipcMain.handle(
+    'share:generate',
+    (_e, args: { versionId: string; kind: 'instance' | 'mods'; mcVersion?: string; loader?: string }) =>
+      generateShareCode(args),
+  )
+  ipcMain.handle('share:import', (_e, code: string) => importShareCode(code))
+  ipcMain.handle('share:lists', () => listSharedLists())
+  ipcMain.handle('share:remove', (_e, id: string) => removeSharedList(id))
+  ipcMain.handle('cloud:upload', () => uploadConfig())
+  ipcMain.handle('cloud:download', () => downloadConfig())
 
   // ---- 存档管理 ----
   ipcMain.handle('saves:list', (_e, gameDir?: string, versionId?: string) => {

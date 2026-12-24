@@ -39,6 +39,7 @@ import type {
   DiskUsageReport,
   DiskCleanKind,
   DiskCleanResult,
+  SharedListRecord,
 } from './types'
 
 export type Source = 'official' | 'bmclapi'
@@ -328,6 +329,24 @@ export interface LauncherApi {
     usage(versionId?: string): Promise<DiskUsageReport>
     /** 清理日志、崩溃报告、缓存与超过保留数量的旧备份 */
     clean(kinds: DiskCleanKind[], keepBackups?: number): Promise<DiskCleanResult>
+  }
+  /** 分享码：生成实例 / Mod 清单，并导入为只读清单 */
+  share: {
+    generate(args: {
+      versionId: string
+      kind: 'instance' | 'mods'
+      mcVersion?: string
+      loader?: string
+    }): Promise<{ ok: boolean; message: string; code?: string }>
+    /** 解析分享码并保存为只读清单 */
+    import(code: string): Promise<{ ok: boolean; message: string; list?: SharedListRecord }>
+    lists(): Promise<SharedListRecord[]>
+    remove(id: string): Promise<boolean>
+  }
+  /** 配置云同步：WebDAV 文件地址或自建 HTTP 接口 */
+  cloud: {
+    upload(): Promise<{ ok: boolean; message: string }>
+    download(): Promise<{ ok: boolean; message: string; applied?: number }>
   }
   health: {
     check(versionId?: string): Promise<HealthReport | null>

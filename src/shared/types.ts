@@ -137,6 +137,14 @@ export interface LauncherConfig {
   skippedLauncherVersion: string
   /** 发现新版本后自动在后台下载，退出启动器时自动安装 */
   autoDownloadUpdates: boolean
+  /** 云同步地址：WebDAV 文件地址或自建 HTTP 接口，空字符串表示未配置 */
+  cloudSyncUrl: string
+  /** 云同步用户名（Basic 认证，可留空） */
+  cloudSyncUser: string
+  /** 云同步密码（Basic 认证，可留空） */
+  cloudSyncPassword: string
+  /** 上次云同步成功时间 */
+  cloudSyncLastAt: number
 }
 
 /** 收藏的资源条目 */
@@ -674,6 +682,31 @@ export interface InstancePackageInfo {
   loader?: string
   size: number
   time: number
+}
+
+/** 分享清单中的单个模组条目 */
+export interface SharedModEntry {
+  /** 模组文件名，例如 sodium-fabric-0.5.8.jar */
+  file: string
+  /** 是否处于禁用状态（原文件带 .disabled 后缀） */
+  disabled?: boolean
+}
+
+/** 可分享的只读清单：实例清单或 Mod 清单 */
+export interface SharedListPayload {
+  kind: 'instance' | 'mods'
+  versionId: string
+  mcVersion: string
+  loader: string
+  mods: SharedModEntry[]
+  createdAt: number
+  note?: string
+}
+
+/** 已导入的只读清单记录 */
+export interface SharedListRecord extends SharedListPayload {
+  id: string
+  file: string
 }
 
 /** 单个实例的磁盘占用 */

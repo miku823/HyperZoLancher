@@ -50,4 +50,8 @@ export const DEFAULT_CONFIG: LauncherConfig = {
   updateMirror: '',
   skippedLauncherVersion: '',
   autoDownloadUpdates: true,
+  cloudSyncUrl: '',
+  cloudSyncUser: '',
+  cloudSyncPassword: '',
+  cloudSyncLastAt: 0,
 }

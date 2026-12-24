@@ -91,6 +91,16 @@ const api: LauncherApi = {
     usage: (versionId) => ipcRenderer.invoke('disk:usage', versionId),
     clean: (kinds, keepBackups) => ipcRenderer.invoke('disk:clean', kinds, keepBackups),
   },
+  share: {
+    generate: (args) => ipcRenderer.invoke('share:generate', args),
+    import: (code) => ipcRenderer.invoke('share:import', code),
+    lists: () => ipcRenderer.invoke('share:lists'),
+    remove: (id) => ipcRenderer.invoke('share:remove', id),
+  },
+  cloud: {
+    upload: () => ipcRenderer.invoke('cloud:upload'),
+    download: () => ipcRenderer.invoke('cloud:download'),
+  },
   crash: {
     diagnose: (gameDir, versionId) => ipcRenderer.invoke('crash:diagnose', gameDir, versionId),
     exportBundle: (report, gameDir) => ipcRenderer.invoke('crash:export', report, gameDir),

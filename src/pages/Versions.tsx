@@ -383,6 +383,29 @@ function InstanceToolsModal({
     }
   }
 
+  /** 生成清单分享码并复制到剪贴板 */
+  async function shareList(kind: 'instance' | 'mods') {
+    setBusy(kind === 'instance' ? 'share-instance' : 'share-mods')
+    try {
+      const result = await window.api.share.generate({
+        versionId: version.id,
+        kind,
+        mcVersion: version.coreVersion,
+        loader: LOADER_LABEL[version.loader] || version.loader,
+      })
+      if (!result.ok || !result.code) {
+        toast(result.message, 'error')
+        return
+      }
+      await navigator.clipboard.writeText(result.code)
+      toast(`${result.message}，已复制到剪贴板`, 'success')
+    } catch (err) {
+      toast(`生成分享码失败：${(err as Error).message}`, 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
   async function clean(kinds: DiskCleanKind[], label: string) {
     if (!window.confirm(`确定清理${label}吗？\n删除后无法恢复，旧备份只保留最近 3 个。`)) return
     setBusy('clean')
@@ -457,6 +480,23 @@ function InstanceToolsModal({
           </div>
           <div className="field-desc" style={{ marginBottom: 10 }}>
             标准格式 zip：instance.json 清单 + version/ 核心与配置 + game/ 模组与存档，可直接发给他人导入。
+          </div>
+
+          <div className="field">
+            <div className="field-label">分享清单</div>
+            <div className="field-body">
+              <button className="btn sm" disabled={!!busy} onClick={() => void shareList('instance')}>
+                <Icon name="file" size={13} />
+                复制实例清单分享码
+              </button>
+              <button className="btn sm" disabled={!!busy} onClick={() => void shareList('mods')}>
+                <Icon name="file" size={13} />
+                复制 Mod 清单分享码
+              </button>
+            </div>
+          </div>
+          <div className="field-desc" style={{ marginBottom: 10 }}>
+            分享码只包含模组文件名与实例信息，不会包含存档或账号；对方可在设置 → 分享与云同步导入为只读清单。
           </div>
 
           <div className="field">

@@ -3,7 +3,7 @@
 一个简洁的 Minecraft 启动器，基于 Electron + React + TypeScript 构建。
 支持原版与主流模组加载器安装、正版 / 离线 / 外置登录、Modrinth 与 CurseForge 资源下载、整合包导入以及实时下载与启动进度显示。
 
-- 版本：1.8.0
+- 版本：1.9.0
 - 平台：Windows（仅提供便携版）
 - 数据独立：便携版所有配置、账号、游戏文件都与 exe 放在同一目录，复制整个文件夹即可迁移
 
@@ -65,7 +65,7 @@
 - 整合包升级：用新整合包直接升级已有实例，保留世界、游戏设置与自行安装的模组，升级前自动完整备份
 - 存档体检：检查 `level.dat` 可读性、区块索引越界与文件体积异常，并提示缺少备份的世界
 - 实例标准化导入导出：标准格式 zip（`instance.json` 清单 + `version/` + `game/`），可选择是否包含世界存档
-- 磁盘占用：按实例与目录分项统计，一键清理游戏日志、崩溃报告、启动器缓存与旧备份（每组保留最近 3 个）
+- 磁盘占用：按实例与目录分项统计，一键清理游戏日志、崩溃报告、启动器缓存与旧备份（每组保留最近 3 个）；统计与清理均为异步执行，扫描期间界面保持可操作
 
 ### 联机（樱花穿透）
 
@@ -106,6 +106,13 @@
 - 系统通知：下载完成、发现启动器新版本与更新包下载完成时弹出通知，可在设置中关闭
 - 诊断包一键导出：日志页可直接导出 zip，包含启动器日志、更新日志、游戏日志、配置（密钥脱敏）、Java 列表、实例与 Mod 清单；有崩溃诊断时额外附带结论与崩溃报告
 
+### 分享与云同步
+
+- 分享码：实例工具可生成实例清单或 Mod 清单分享码（`HZL1:` 开头），只含版本、游戏版本、加载器与模组文件名，一键复制发给他人
+- 只读清单：粘贴分享码导入后只读保存，可在设置中查看模组数量与来源实例并删除，不会改动当前实例
+- 配置云同步：支持 WebDAV 文件地址或自建 HTTP 接口，可上传 / 下载外观、启动、下载与更新设置及实例清单
+- 同步范围只包含白名单字段，账号令牌、API Key、云同步密码与本机路径不会上传；下载仅覆盖白名单字段，其它设置保持不变
+
 ### 外观
 
 - 主题模式：浅色 / 深色 / 跟随系统
@@ -116,7 +123,160 @@
 
 ---
 
+## 技术栈
+
+| 分类 | 技术 |
+| --- | --- |
+| 桌面框架 | Electron 33 |
+| 构建工具 | Vite 6 + vite-plugin-electron |
+| 界面 | React 18 + TypeScript 5.7 |
+| 状态管理 | Zustand 5 |
+| 压缩处理 | adm-zip |
+| 打包 | electron-builder 25（portable） |
+
+---
+
+## 目录结构
+
+```
+plain-launcher/
+├─ electron/                 # 主进程
+│  ├─ main.ts                # 应用入口、窗口与 IPC 注册
+│  ├─ preload.ts             # 预加载脚本，暴露 window.api
+│  ├─ env.ts                 # 便携版数据目录设置
+│  └─ core/
+│     ├─ accounts.ts         # 账号管理
+│     ├─ auth/               # 微软 / Authlib 登录
+│     │  ├─ microsoft.ts
+│     │  ├─ msWebLogin.ts
+│     │  └─ authlib.ts
+│     ├─ config.ts           # 配置读写
+│     ├─ versions.ts         # 版本列表、安装、删除
+│     ├─ download.ts         # 带进度、暂停与取消的下载器
+│     ├─ downloadTasks.ts    # 下载任务状态、重试与批量控制
+│     ├─ dependencies.ts     # Mod 必需前置递归解析
+│     ├─ instanceBackups.ts  # 完整实例备份与安全恢复
+│     ├─ modpackUpgrade.ts   # 整合包升级（保留存档、设置与用户模组）
+│     ├─ instancePackage.ts  # 实例包标准化导入导出
+│     ├─ saveHealth.ts       # 存档区块与备份体检
+│     ├─ diskUsage.ts        # 磁盘占用统计与清理
+│     ├─ shareCode.ts        # 实例 / Mod 清单分享码与只读清单
+│     ├─ cloudSync.ts        # 配置云同步（WebDAV / 自建接口）
+│     ├─ health.ts           # 启动前体检与文件修复
+│     ├─ loaders.ts          # Fabric / Forge / NeoForge 安装
+│     ├─ launch.ts           # 启动参数与进程管理
+│     ├─ java.ts             # Java 检测与版本匹配
+│     ├─ rules.ts            # 版本规则与依赖库解析
+│     ├─ mods.ts             # 模组文件解析
+│     ├─ modrinth.ts         # Modrinth API
+│     ├─ curseforge.ts       # CurseForge API
+│     ├─ modpack.ts          # 整合包导入
+│     ├─ skin.ts             # 皮肤与头像
+│     ├─ skinServer.ts       # 离线皮肤本地 Yggdrasil 服务
+│     ├─ memory.ts           # 内存优化
+│     ├─ gameWindow.ts       # 游戏窗口状态
+│     ├─ http.ts             # 网络请求
+│     ├─ log.ts              # 日志
+│     └─ paths.ts            # 路径工具
+├─ src/                      # 渲染进程
+│  ├─ pages/                 # 首页 / 版本 / 资源 / 存档 / 设置等
+│  ├─ components/            # 标题栏、侧边栏、账号弹窗、头像等
+│  ├─ store/useStore.ts      # Zustand 状态
+│  ├─ shared/                # 类型定义、IPC 封装、默认配置
+│  ├─ utils/format.ts        # 格式化工具
+│  └─ styles/                # 全局样式
+├─ build/                    # 应用图标
+├─ index.html
+├─ package.json
+├─ tsconfig.json
+└─ vite.config.ts
+```
+
+---
+
+## 开发
+
+环境要求：Node.js 18+、Windows。
+
+```bash
+npm install
+npm run dev
+```
+
+`npm run dev` 会同时启动 Vite 开发服务器与 Electron 主进程，修改渲染层代码支持热更新。
+
+仅做类型检查：
+
+```bash
+npx tsc --noEmit
+```
+
+生产构建（生成 `dist/` 与 `dist-electron/`）：
+
+```bash
+npm run build
+```
+
+---
+
+## 打包
+
+项目只输出便携版：
+
+```bash
+npm run dist
+```
+
+产物路径：`release/HyperZoLauncher 1.1.0.exe`
+
+如果 electron-builder 下载二进制文件较慢，可以先设置镜像与缓存目录再执行打包：
+
+```powershell
+$env:ELECTRON_BUILDER_CACHE = "$PWD\.eb-cache"
+$env:ELECTRON_BUILDER_BINARIES_MIRROR = "https://npmmirror.com/mirrors/electron-builder-binaries/"
+$env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
+node node_modules\electron-builder\cli.js --win portable --publish never
+```
+
+---
+
+## 数据目录
+
+便携版检测到 `PORTABLE_EXECUTABLE_DIR` 后，会把用户数据目录指向 exe 同级的 `HyperZoLauncher-Data`：
+
+```
+HyperZoLauncher 1.1.0.exe
+HyperZoLauncher-Data/
+├─ config.json          # 启动器配置
+├─ accounts.json        # 账号信息
+├─ logs/                # 运行日志
+└─ ...
+```
+
+游戏文件默认存放于启动器所在目录下的 `.minecraft`：启动时自动检测，已存在则直接沿用，不存在则自动创建；若该目录不可写（例如放在受保护的系统目录），会自动退回系统用户目录下的 `.minecraft`。可在设置中自定义游戏目录。
+
+---
+
 ## 配置说明
+
+### 微软正版登录
+
+启动器内置了一个 Azure 应用（客户端）ID，开箱即可登录。若要使用自己的应用：
+
+1. 在 [Azure 门户](https://portal.azure.com/) 注册应用，账户类型选择支持个人 Microsoft 账号
+2. 平台选择「移动和桌面应用程序」，启用公共客户端流
+3. 重定向 URI 填写 `http://localhost`（启动器回调使用动态端口，无需填写端口与路径）
+4. 将「应用程序(客户端) ID」填入设置页的微软登录配置
+
+若登录失败，界面会提示具体的 AADSTS 错误码及中文说明。
+
+### CurseForge
+
+CurseForge 的搜索与下载接口需要 API Key。获取方式：
+
+1. 访问 [CurseForge 开发者控制台](https://console.curseforge.com/) 申请 API Key
+2. 在设置页填入 Key 并保存，程序会校验有效性
+3. 未填写 Key 时自动使用社区 MCIM 公共代理（`mod.mcimirror.top`），不可用时回退 `api.curse.tools`
 
 ### 下载源
 
@@ -136,6 +296,7 @@
 - GitHub 直连失败时依次尝试上次成功的镜像与内置镜像列表（gh-proxy.com、ghfast.top、ghproxy.net），也可在设置中填写自定义加速前缀，更新检查与更新包下载共用同一套回退，不关闭 HTTPS 证书校验
 - 检查结果缓存 10 分钟并合并并发请求，手动「检查更新」绕过缓存；403/429/5xx 会提示限流、请求过频或服务异常
 - 更新包、更新记录与 `update.log` 保存在启动器所在目录的 `update` 文件夹（该目录不可写时退回系统临时目录）；日志页「启动器更新」区块可查看更新记录，失败时给出手动下载入口与目录路径
+- 发布时请把便携版产物 `HyperZoLauncher.exe`（固定名称，不带版本号）上传为 Release 附件，标签使用版本号（如 `1.8.0`、`v1.8.0` 或 `HyperZoLancher-v1.8.0`）；测试通道的版本请标记为 pre-release
 
 ---
 

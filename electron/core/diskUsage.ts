@@ -22,14 +22,19 @@ import type {
 const MAX_VISITS = 200000
 const DEFAULT_KEEP_BACKUPS = 3
 
-function dirSize(dir: string): number {
+/** 让出一次事件循环：磁盘扫描动辄几万文件，必须保持窗口与其它 IPC 可响应 */
+function yieldToLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
+async function dirSize(dir: string): Promise<number> {
   let total = 0
   let visited = 0
-  const walk = (current: string) => {
+  const walk = async (current: string): Promise<void> => {
     if (visited > MAX_VISITS) return
     let entries: fs.Dirent[]
     try {
-      entries = fs.readdirSync(current, { withFileTypes: true })
+      entries = await fs.promises.readdir(current, { withFileTypes: true })
     } catch {
       return
     }
@@ -37,17 +42,20 @@ function dirSize(dir: string): number {
       visited++
       if (visited > MAX_VISITS) return
       const full = path.join(current, entry.name)
-      if (entry.isDirectory()) walk(full)
-      else {
+      if (entry.isDirectory()) {
+        await walk(full)
+      } else {
         try {
-          total += fs.statSync(full).size
+          total += (await fs.promises.stat(full)).size
         } catch {
           /* 文件可能已被删除 */
         }
       }
+      // 每处理一批文件让出事件循环，避免界面与其它页面操作被阻塞
+      if (visited % 300 === 0) await yieldToLoop()
     }
   }
-  walk(dir)
+  await walk(dir)
   return total
 }
 
@@ -156,48 +164,55 @@ function planOldBackups(keep: number): BackupPlan {
   return plan
 }
 
-function clearDir(dir: string): number {
+async function clearDir(dir: string): Promise<number> {
   let freed = 0
   let entries: fs.Dirent[]
   try {
-    entries = fs.readdirSync(dir, { withFileTypes: true })
+    entries = await fs.promises.readdir(dir, { withFileTypes: true })
   } catch {
     return 0
   }
+  let index = 0
   for (const entry of entries) {
     const full = path.join(dir, entry.name)
     try {
       if (entry.isDirectory()) {
-        freed += dirSize(full)
-        fs.rmSync(full, { recursive: true, force: true })
+        freed += await dirSize(full)
+        await fs.promises.rm(full, { recursive: true, force: true })
       } else {
-        freed += fs.statSync(full).size
-        fs.rmSync(full, { force: true })
+        freed += (await fs.promises.stat(full)).size
+        await fs.promises.rm(full, { force: true })
       }
     } catch (err) {
       log('warn', `清理 ${full} 失败：${(err as Error).message}`)
     }
+    if (++index % 20 === 0) await yieldToLoop()
   }
   return freed
 }
 
-/** 统计磁盘占用 */
-export function scanDiskUsage(args: { rootDir: string; versionId?: string }): DiskUsageReport {
+/** 统计磁盘占用：异步遍历并定期让出事件循环，扫描期间界面保持可操作 */
+export async function scanDiskUsage(args: {
+  rootDir: string
+  versionId?: string
+}): Promise<DiskUsageReport> {
   const { rootDir } = args
   const versions = versionsDir(rootDir)
   const parts: DiskUsagePart[] = []
-  const push = (key: string, label: string, dir: string) => {
-    const size = dirSize(dir)
+  const push = async (key: string, label: string, dir: string) => {
+    const size = await dirSize(dir)
     if (size > 0) parts.push({ key, label, size })
+    await yieldToLoop()
   }
-  push('versions', '游戏实例', versions)
-  push('libraries', '依赖库', path.join(rootDir, 'libraries'))
-  push('assets', '游戏资源', path.join(rootDir, 'assets'))
-  push('mods', '全局模组', path.join(rootDir, 'mods'))
-  push('saves', '全局存档', path.join(rootDir, 'saves'))
-  const backupsSize = backupDirs().reduce((sum, dir) => sum + dirSize(dir), 0)
+  await push('versions', '游戏实例', versions)
+  await push('libraries', '依赖库', path.join(rootDir, 'libraries'))
+  await push('assets', '游戏资源', path.join(rootDir, 'assets'))
+  await push('mods', '全局模组', path.join(rootDir, 'mods'))
+  await push('saves', '全局存档', path.join(rootDir, 'saves'))
+  let backupsSize = 0
+  for (const dir of backupDirs()) backupsSize += await dirSize(dir)
   if (backupsSize > 0) parts.push({ key: 'backups', label: '实例与存档备份', size: backupsSize })
-  push('cache', '启动器缓存', launcherCacheDir())
+  await push('cache', '启动器缓存', launcherCacheDir())
 
   const instances: InstanceDiskUsage[] = []
   for (const id of listVersionDirs(rootDir)) {
@@ -205,18 +220,24 @@ export function scanDiskUsage(args: { rootDir: string; versionId?: string }): Di
     const dir = path.join(versionsDir(rootDir), id)
     instances.push({
       versionId: id,
-      total: dirSize(dir),
-      mods: dirSize(path.join(dir, 'mods')),
-      saves: dirSize(path.join(dir, 'saves')),
-      logs: dirSize(path.join(dir, 'logs')),
+      total: await dirSize(dir),
+      mods: await dirSize(path.join(dir, 'mods')),
+      saves: await dirSize(path.join(dir, 'saves')),
+      logs: await dirSize(path.join(dir, 'logs')),
     })
+    await yieldToLoop()
   }
   instances.sort((a, b) => b.total - a.total)
 
+  const sumDirs = async (kind: 'logs' | 'crashReports' | 'cache') => {
+    let total = 0
+    for (const dir of cleanableDirs(rootDir, kind)) total += await dirSize(dir)
+    return total
+  }
   const cleanable: Record<DiskCleanKind, number> = {
-    logs: cleanableDirs(rootDir, 'logs').reduce((sum, dir) => sum + dirSize(dir), 0),
-    crashReports: cleanableDirs(rootDir, 'crashReports').reduce((sum, dir) => sum + dirSize(dir), 0),
-    cache: cleanableDirs(rootDir, 'cache').reduce((sum, dir) => sum + dirSize(dir), 0),
+    logs: await sumDirs('logs'),
+    crashReports: await sumDirs('crashReports'),
+    cache: await sumDirs('cache'),
     oldBackups: planOldBackups(DEFAULT_KEEP_BACKUPS).bytes,
   }
 
@@ -237,12 +258,12 @@ const KIND_LABEL: Record<DiskCleanKind, string> = {
   oldBackups: '旧备份',
 }
 
-/** 清理指定项，返回释放的字节数 */
-export function cleanDisk(args: {
+/** 清理指定项，返回释放的字节数；异步删除避免阻塞界面 */
+export async function cleanDisk(args: {
   rootDir: string
   kinds: DiskCleanKind[]
   keepBackups?: number
-}): DiskCleanResult {
+}): Promise<DiskCleanResult> {
   const keep = Math.max(1, args.keepBackups ?? DEFAULT_KEEP_BACKUPS)
   const detail: Array<{ kind: DiskCleanKind; freed: number }> = []
   let freed = 0
@@ -253,15 +274,16 @@ export function cleanDisk(args: {
       const plan = planOldBackups(keep)
       for (const file of plan.remove) {
         try {
-          fs.rmSync(file, { force: true })
+          await fs.promises.rm(file, { force: true })
         } catch (err) {
           log('warn', `删除旧备份失败：${file} (${(err as Error).message})`)
         }
+        await yieldToLoop()
       }
       amount = plan.bytes
     } else {
       for (const dir of cleanableDirs(args.rootDir, kind)) {
-        amount += clearDir(dir)
+        amount += await clearDir(dir)
       }
     }
     detail.push({ kind, freed: amount })
