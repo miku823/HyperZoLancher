@@ -93,6 +93,7 @@ import { upgradeModpack } from './core/modpackUpgrade'
 import { exportInstancePackage, importInstancePackage } from './core/instancePackage'
 import { checkSaveHealth } from './core/saveHealth'
 import { scanDiskUsage, cleanDisk, formatSize } from './core/diskUsage'
+import { findCached, storeCached, trimResourceCache } from './core/resourceCache'
 import { generateShareCode, importShareCode, listSharedLists, removeSharedList } from './core/shareCode'
 import { uploadConfig, downloadConfig } from './core/cloudSync'
 import { diagnose, exportBundle } from './core/crash'
@@ -272,6 +273,22 @@ async function installResourceTask(
     existingFiles = new Set(fs.readdirSync(destDir))
     let rootFile = ''
     for (const item of ordered) {
+      const cacheKey = {
+        provider: item.source || 'modrinth',
+        projectId: item.projectId,
+        versionId: item.versionId,
+        type: item.type,
+      }
+      // 命中本地缓存时直接复制，避免同一资源版本重复下载
+      const cached = findCached(cacheKey)
+      if (cached) {
+        const target = path.join(destDir, cached.fileName)
+        fs.copyFileSync(cached.file, target)
+        downloaded.push(target)
+        sendProgress({ stage: 'resource', message: `使用本地缓存：${cached.fileName}`, current: 1, total: 1 })
+        if (item === args) rootFile = target
+        continue
+      }
       const common = {
         projectId: item.projectId,
         versionId: item.versionId,
@@ -286,6 +303,7 @@ async function installResourceTask(
         item.source === 'curseforge'
           ? await cfDownloadResource(common)
           : await downloadResourceFile(common)
+      storeCached({ ...cacheKey, fileName: path.basename(filePath) }, filePath)
       downloaded.push(filePath)
       if (item === args) rootFile = filePath
     }
@@ -2159,6 +2177,8 @@ if (!gotLock) {
     // 清理上次更新遗留文件，并按配置的间隔定时检查更新
     initUpdateState()
     scheduleUpdateChecks()
+    // 资源去重缓存放到启动后空闲时段清理，避免影响首屏
+    setTimeout(() => trimResourceCache(), 8000)
     // 启动后静默检查启动器更新，发现新版本时通知界面并按需后台预下载
     setTimeout(() => void silentLauncherUpdateCheck(), 4000)
 

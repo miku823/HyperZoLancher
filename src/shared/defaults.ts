@@ -54,4 +54,6 @@ export const DEFAULT_CONFIG: LauncherConfig = {
   cloudSyncUser: '',
   cloudSyncPassword: '',
   cloudSyncLastAt: 0,
+  overlayEnabled: true,
+  configVersion: 2,
 }

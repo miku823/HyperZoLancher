@@ -261,7 +261,17 @@ export default function App() {
           </div>
         </div>
       )}
-      <Toasts />
+      <div
+        style={
+          config.overlayEnabled
+            ? { position: 'fixed', inset: 0, pointerEvents: 'none', zIndex: 130 }
+            : undefined
+        }
+      >
+        <div style={config.overlayEnabled ? { pointerEvents: 'auto' } : undefined}>
+          <Toasts />
+        </div>
+      </div>
     </div>
   )
 }

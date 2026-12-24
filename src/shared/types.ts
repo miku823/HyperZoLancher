@@ -145,6 +145,10 @@ export interface LauncherConfig {
   cloudSyncPassword: string
   /** 上次云同步成功时间 */
   cloudSyncLastAt: number
+  /** 覆盖层实验：下载任务中心与提示使用统一浮层层级 */
+  overlayEnabled: boolean
+  /** 配置结构版本，由迁移层维护 */
+  configVersion?: number
 }
 
 /** 收藏的资源条目 */

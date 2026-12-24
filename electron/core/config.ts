@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { CONFIG_PATH, ensureDir, APP_DIR, recommendMemory } from './paths'
 import { DEFAULT_CONFIG } from '../../src/shared/defaults'
+import { migrateConfig } from './configMigration'
 import type { LauncherConfig } from '../../src/shared/types'
 
 export const defaultConfig = { ...DEFAULT_CONFIG }
@@ -13,12 +14,8 @@ export function loadConfig(): LauncherConfig {
   let config = { ...defaultConfig }
   try {
     if (fs.existsSync(CONFIG_PATH)) {
-      const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'))
-      // 旧版本只有 darkMode 开关，迁移到主题模式
-      if (raw && typeof raw === 'object' && !('themeMode' in raw) && raw.darkMode) {
-        raw.themeMode = 'dark'
-      }
-      config = { ...config, ...raw }
+      const raw = migrateConfig(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8')) as Record<string, unknown>)
+      config = { ...config, ...raw } as LauncherConfig
     }
   } catch (err) {
     console.error('读取配置失败，使用默认配置', err)

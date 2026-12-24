@@ -819,6 +819,15 @@ export function Settings() {
             <div className="field-desc">
               下载完成、发现启动器新版本时在系统通知中心提示；关闭后只保留启动器内的提示。
             </div>
+            <Field label="覆盖层实验">
+              <Switch
+                on={config.overlayEnabled}
+                onChange={(v) => saveConfig({ overlayEnabled: v })}
+              />
+            </Field>
+            <div className="field-desc">
+              把提示浮层统一挂到窗口最上层，避免被页面内容遮挡；如遇弹窗层级异常可关闭。
+            </div>
           </Section>
 
           <ShareCloudSection />
