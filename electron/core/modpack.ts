@@ -92,6 +92,34 @@ function createVersionEntry(
   return dir
 }
 
+/** 把整合包自带的 mods 文件清单写入 modpack.json，升级时用于区分用户自行安装的模组 */
+function recordPackMods(versionDir: string): void {
+  const file = path.join(versionDir, 'modpack.json')
+  let base: Record<string, unknown> = {}
+  try {
+    const value: unknown = JSON.parse(fs.readFileSync(file, 'utf-8'))
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      base = value as Record<string, unknown>
+    }
+  } catch {
+    /* 清单缺失时重新写一份 */
+  }
+  let modFiles: string[] = []
+  try {
+    modFiles = fs
+      .readdirSync(path.join(versionDir, 'mods'), { withFileTypes: true })
+      .filter((entry) => entry.isFile() && /\.jar(\.disabled)?$/i.test(entry.name))
+      .map((entry) => entry.name.toLowerCase())
+  } catch {
+    /* 没有 mods 目录 */
+  }
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ ...base, modFiles }, null, 2),
+    'utf-8',
+  )
+}
+
 function writeZipEntry(root: string, entry: AdmZip.IZipEntry, rel: string): boolean {
   if (!rel || entry.isDirectory) return false
   if (/(^|\/)__MACOSX\//.test(rel) || /(^|\/)\.DS_Store$/.test(rel)) return false
@@ -356,6 +384,8 @@ async function importCurseForgeZip(
     if (writeZipEntry(versionDir, entry, name.slice(overridePrefix.length))) extracted++
   }
 
+  recordPackMods(versionDir)
+
   opts.onProgress({ stage: 'finish', message: '整合包导入完成', current: 1, total: 1 })
   const failedNote = failures.length ? `，${failures.length} 个文件下载失败（可稍后重试）` : ''
   return {
@@ -465,6 +495,8 @@ async function importMrpack(
     if (writeZipEntry(versionDir, entry, name.slice(prefix.length))) extracted++
   }
 
+  recordPackMods(versionDir)
+
   opts.onProgress({ stage: 'finish', message: '整合包导入完成', current: 1, total: 1 })
   const failedNote = failures.length ? `，${failures.length} 个文件下载失败（可稍后重试）` : ''
   return {
@@ -515,6 +547,8 @@ async function importGenericZip(
   if (count === 0) {
     return { ok: false, message: '压缩包内没有可导入的文件' }
   }
+
+  recordPackMods(versionDir)
 
   opts.onProgress({ stage: 'finish', message: '整合包导入完成', current: 1, total: 1 })
   return {

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Icon } from '../components/icons'
 import { useStore } from '../store/useStore'
 import { formatBytes } from '../utils/format'
-import type { InstanceBackup, SaveBackup, SaveEntry } from '../shared/types'
+import type { InstanceBackup, SaveBackup, SaveEntry, SaveHealthReport } from '../shared/types'
 
 function formatTime(ts: number): string {
   if (!ts) return '未知'
@@ -13,6 +13,13 @@ function formatTime(ts: number): string {
     hour: '2-digit',
     minute: '2-digit',
   })
+}
+
+/** 存档体检状态文案 */
+const HEALTH_STATUS: Record<'ok' | 'warn' | 'error', string> = {
+  ok: '正常',
+  warn: '需注意',
+  error: '损坏',
 }
 
 export function Saves() {
@@ -26,6 +33,8 @@ export function Saves() {
   const [loading, setLoading] = useState(true)
   /** 正在处理的项目标识，避免重复点击 */
   const [busy, setBusy] = useState('')
+  const [health, setHealth] = useState<SaveHealthReport | null>(null)
+  const [healthBusy, setHealthBusy] = useState(false)
 
   const refresh = useCallback(async () => {
     setLoading(true)
@@ -54,7 +63,19 @@ export function Saves() {
     try {
       const res = await window.api.saves.backup(save.id, undefined, config.selectedVersion || undefined)
       toast(res.message, res.ok ? 'success' : 'error')
-      if (res.ok) setBackups(await window.api.saves.backups())
+      if (res.ok) {
+        setBackups(await window.api.saves.backups())
+        setHealth((prev) =>
+          prev
+            ? {
+                ...prev,
+                entries: prev.entries.map((entry) =>
+                  entry.id === save.id ? { ...entry, hasBackup: true } : entry,
+                ),
+              }
+            : prev,
+        )
+      }
     } finally {
       setBusy('')
     }
@@ -130,6 +151,26 @@ export function Saves() {
     if (ok) setInstances(await window.api.instances.list())
   }
 
+  /** 存档体检：检查区块损坏、异常体积与缺失备份 */
+  async function runHealth() {
+    setHealthBusy(true)
+    try {
+      const report = await window.api.saves.health(undefined, config.selectedVersion || undefined)
+      setHealth(report)
+      if (report.errorCount > 0) {
+        toast(`体检完成：${report.errorCount} 个存档存在严重问题`, 'error')
+      } else if (report.warnCount > 0) {
+        toast(`体检完成：${report.warnCount} 个存档需要注意`, 'info')
+      } else {
+        toast('体检完成：存档状态良好', 'success')
+      }
+    } catch (err) {
+      toast(`存档体检失败：${(err as Error).message}`, 'error')
+    } finally {
+      setHealthBusy(false)
+    }
+  }
+
   return (
     <div className="page">
       <div className="page-header">
@@ -198,6 +239,93 @@ export function Saves() {
               </div>
             ))}
           </div>
+        )}
+      </div>
+
+      <div className="card card-pad">
+        <div className="card-title">
+          <Icon name="shield" size={14} />
+          存档体检
+          <span className="hint">区块完整性、异常体积与备份状态</span>
+          <button className="btn sm primary" disabled={healthBusy} onClick={() => void runHealth()}>
+            <Icon
+              name={healthBusy ? 'refresh' : 'shield'}
+              size={13}
+              className={healthBusy ? 'spin' : undefined}
+            />
+            {healthBusy ? '检查中' : '开始体检'}
+          </button>
+        </div>
+        {!health ? (
+          <div className="field-desc">
+            检查 level.dat 是否可读、region 区块文件是否损坏或体积异常，并提示哪些世界还没有备份。
+          </div>
+        ) : health.entries.length === 0 ? (
+          <div className="empty-desc">当前目录没有可体检的存档。</div>
+        ) : (
+          <>
+            <div className="field-desc" style={{ marginBottom: 6 }}>
+              共检查 {health.entries.length} 个存档，合计 {formatBytes(health.totalSize)}
+              {health.errorCount > 0 ? ` · ${health.errorCount} 个损坏` : ''}
+              {health.warnCount > 0 ? ` · ${health.warnCount} 个需注意` : ''}
+              {health.errorCount === 0 && health.warnCount === 0 ? ' · 状态良好' : ''}
+            </div>
+            <div className="list">
+              {health.entries.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="row-card"
+                  style={{ padding: '10px 12px', alignItems: 'flex-start' }}
+                >
+                  <div className="row-main">
+                    <div className="row-name">
+                      {entry.name}
+                      <span
+                        className={`tag${
+                          entry.status === 'error' ? ' red' : entry.status === 'ok' ? ' primary' : ''
+                        }`}
+                      >
+                        {HEALTH_STATUS[entry.status]}
+                      </span>
+                      {entry.versionName && <span className="tag">{entry.versionName}</span>}
+                    </div>
+                    <div className="row-meta">
+                      <span>{formatBytes(entry.size)}</span>
+                      <span>·</span>
+                      <span>最近保存 {formatTime(entry.lastPlayed)}</span>
+                      <span>·</span>
+                      <span>{entry.hasBackup ? '已有备份' : '无备份'}</span>
+                    </div>
+                    {entry.issues.map((issue, index) => (
+                      <div key={`${entry.id}-${index}`} style={{ marginTop: 5 }}>
+                        <div
+                          style={{
+                            fontSize: 12,
+                            color: issue.level === 'error' ? 'var(--red)' : undefined,
+                          }}
+                        >
+                          {issue.title}：{issue.detail}
+                        </div>
+                        <div className="field-desc" style={{ marginTop: 0 }}>
+                          建议：{issue.suggestion}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  {!entry.hasBackup && (
+                    <button
+                      className="btn sm"
+                      disabled={busy === entry.id}
+                      onClick={() => void backup(entry)}
+                    >
+                      <Icon name="download" size={13} />
+                      备份
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </>
         )}
       </div>
 

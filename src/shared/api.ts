@@ -34,6 +34,11 @@ import type {
   InstanceBackup,
   HealthReport,
   HealthCheckId,
+  ModpackUpgradeResult,
+  SaveHealthReport,
+  DiskUsageReport,
+  DiskCleanKind,
+  DiskCleanResult,
 } from './types'
 
 export type Source = 'official' | 'bmclapi'
@@ -190,6 +195,8 @@ export interface LauncherApi {
     ): Promise<{ ok: boolean; message: string }>
     removeBackup(file: string): Promise<boolean>
     openDir(kind: 'game' | 'backup'): Promise<void>
+    /** 存档体检：损坏区块、异常体积与缺失备份 */
+    health(gameDir?: string, versionId?: string): Promise<SaveHealthReport>
   }
   crash: {
     /** 诊断最近一次启动（或指定版本）的异常退出 */
@@ -299,6 +306,23 @@ export interface LauncherApi {
     import(targetVersionId?: string): Promise<OpResult>
     remove(file: string): Promise<boolean>
     openDir(): Promise<void>
+    /** 选择新整合包并升级指定实例，保留存档、设置与用户自行安装的模组 */
+    upgrade(versionId?: string): Promise<ModpackUpgradeResult>
+    /** 直接使用拖入或指定的整合包升级实例 */
+    upgradeFile(filePath: string, versionId?: string): Promise<ModpackUpgradeResult>
+    /** 导出标准化实例包（zip），可选包含世界存档 */
+    exportPackage(
+      versionId?: string,
+      includeSaves?: boolean,
+    ): Promise<{ ok: boolean; message: string; file?: string }>
+    /** 导入标准化实例包 */
+    importPackage(targetVersionId?: string): Promise<OpResult>
+  }
+  disk: {
+    /** 统计游戏目录与实例的磁盘占用，以及可清理项大小 */
+    usage(versionId?: string): Promise<DiskUsageReport>
+    /** 清理日志、崩溃报告、缓存与超过保留数量的旧备份 */
+    clean(kinds: DiskCleanKind[], keepBackups?: number): Promise<DiskCleanResult>
   }
   health: {
     check(versionId?: string): Promise<HealthReport | null>

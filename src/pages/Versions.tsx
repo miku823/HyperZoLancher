@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Icon } from '../components/icons'
 import { Mask } from '../components/Mask'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL, LOADER_SHORT, TYPE_LABEL, formatDate, downloadPercent, downloadDetail, formatBytes } from '../utils/format'
 import type {
+  DiskCleanKind,
+  DiskUsageReport,
   DownloadProgress,
   LocalVersion,
   RemoteVersion,
@@ -67,6 +69,8 @@ export function Versions() {
   const [installOpen, setInstallOpen] = useState(false)
   const [removing, setRemoving] = useState('')
   const [settingVersion, setSettingVersion] = useState<LocalVersion | null>(null)
+  /** 打开实例工具（升级整合包 / 导出实例包 / 磁盘占用）的版本 */
+  const [toolVersion, setToolVersion] = useState<LocalVersion | null>(null)
   /** 正在拖拽的版本，用于调整实例顺序 */
   const [dragId, setDragId] = useState('')
 
@@ -98,8 +102,19 @@ export function Versions() {
     await saveConfig({ instanceOrder: next })
   }
 
-  async function handleRemove(id: string) {
-    if (!window.confirm(`确定要删除版本「${id}」吗？\n该操作会删除整个版本文件夹，且无法恢复。`)) return
+  /** 导入标准化实例包，可选指定新的版本名称 */
+  async function importPackage() {
+    const name = window.prompt('输入导入后的版本名称；留空则使用实例包中的原名称：', '')
+    if (name === null) return
+    const result = await window.api.instances.importPackage(name.trim() || undefined)
+    toast(
+      result.message,
+      result.ok ? 'success' : result.message.includes('取消') ? 'info' : 'error',
+    )
+    if (result.ok) await refreshVersions()
+  }
+
+  async function handleRemove(id: string) {    if (!window.confirm(`确定要删除版本「${id}」吗？\n该操作会删除整个版本文件夹，且无法恢复。`)) return
     setRemoving(id)
     const ok = await window.api.versions.remove(config.gameDir || undefined, id)
     setRemoving('')
@@ -125,6 +140,10 @@ export function Versions() {
           <button className="btn primary" onClick={() => setInstallOpen(true)}>
             <Icon name="download" size={15} />
             下载新版本
+          </button>
+          <button className="btn" onClick={() => void importPackage()}>
+            <Icon name="restore" size={15} />
+            导入实例包
           </button>
           <button className="btn icon" title="刷新" onClick={() => refreshVersions()}>
             <Icon name="refresh" size={15} />
@@ -235,6 +254,16 @@ export function Versions() {
                   </button>
                   <button
                     className="btn sm icon"
+                    title="实例工具：升级整合包 / 导出实例包 / 磁盘占用"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setToolVersion(v)
+                    }}
+                  >
+                    <Icon name="sparkles" size={14} />
+                  </button>
+                  <button
+                    className="btn sm icon"
                     title="版本设置"
                     onClick={(e) => {
                       e.stopPropagation()
@@ -275,7 +304,220 @@ export function Versions() {
       {settingVersion && (
         <VersionSettingsModal version={settingVersion} onClose={() => setSettingVersion(null)} />
       )}
+      {toolVersion && (
+        <InstanceToolsModal
+          version={toolVersion}
+          onClose={() => setToolVersion(null)}
+          onDone={async () => {
+            await refreshVersions()
+          }}
+        />
+      )}
     </div>
+  )
+}
+
+/** 单实例工具：升级整合包、导出实例包与磁盘占用清理 */
+function InstanceToolsModal({
+  version,
+  onClose,
+  onDone,
+}: {
+  version: LocalVersion
+  onClose: () => void
+  onDone: () => Promise<void>
+}) {
+  const toast = useStore((s) => s.toast)
+  const [busy, setBusy] = useState('')
+  const [includeSaves, setIncludeSaves] = useState(false)
+  const [usage, setUsage] = useState<DiskUsageReport | null>(null)
+  const [loadingUsage, setLoadingUsage] = useState(false)
+
+  const loadUsage = useCallback(async () => {
+    setLoadingUsage(true)
+    try {
+      setUsage(await window.api.disk.usage(version.id))
+    } catch (err) {
+      toast(`统计磁盘占用失败：${(err as Error).message}`, 'error')
+    } finally {
+      setLoadingUsage(false)
+    }
+  }, [toast, version.id])
+
+  useEffect(() => {
+    void loadUsage()
+  }, [loadUsage])
+
+  /** 用新整合包升级：升级前自动完整备份，失败时保留原实例 */
+  async function upgrade() {
+    const confirmed = window.confirm(
+      `用新整合包升级「${version.id}」？\n\n保留：世界存档、游戏设置、自行安装的模组\n替换：版本核心与整合包自带的模组和配置\n\n升级前会自动生成完整实例备份，是否继续？`,
+    )
+    if (!confirmed) return
+    setBusy('upgrade')
+    try {
+      const result = await window.api.instances.upgrade(version.id)
+      toast(
+        result.message,
+        result.ok ? 'success' : result.message.includes('取消') ? 'info' : 'error',
+      )
+      if (result.ok) {
+        await onDone()
+        onClose()
+      }
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function exportPackage() {
+    setBusy('export')
+    try {
+      const result = await window.api.instances.exportPackage(version.id, includeSaves)
+      toast(
+        result.message,
+        result.ok ? 'success' : result.message.includes('取消') ? 'info' : 'error',
+      )
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function clean(kinds: DiskCleanKind[], label: string) {
+    if (!window.confirm(`确定清理${label}吗？\n删除后无法恢复，旧备份只保留最近 3 个。`)) return
+    setBusy('clean')
+    try {
+      const result = await window.api.disk.clean(kinds)
+      toast(result.message, 'success')
+      await loadUsage()
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const instanceTotal = usage?.instances.find((item) => item.versionId === version.id)?.total ?? 0
+  const cleanable: Array<{ kind: DiskCleanKind; label: string; size: number }> = usage
+    ? [
+        { kind: 'logs', label: '游戏日志', size: usage.cleanable.logs },
+        { kind: 'crashReports', label: '崩溃报告', size: usage.cleanable.crashReports },
+        { kind: 'cache', label: '启动器缓存', size: usage.cleanable.cache },
+        { kind: 'oldBackups', label: '旧备份（保留最近 3 个）', size: usage.cleanable.oldBackups },
+      ]
+    : []
+
+  return (
+    <Mask onClose={onClose}>
+      <div className="modal" style={{ maxWidth: 620 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <Icon name="sparkles" size={17} />
+          <div className="modal-title">实例工具 · {version.id}</div>
+          <div style={{ flex: 1 }} />
+          <button className="btn sm icon ghost" onClick={onClose}>
+            <Icon name="x" size={15} />
+          </button>
+        </div>
+
+        <div className="modal-body">
+          <div className="field">
+            <div className="field-label">升级整合包</div>
+            <div className="field-body">
+              <button
+                className="btn primary"
+                disabled={!!busy}
+                onClick={() => void upgrade()}
+              >
+                <Icon
+                  name={busy === 'upgrade' ? 'refresh' : 'download'}
+                  size={14}
+                  className={busy === 'upgrade' ? 'spin' : undefined}
+                />
+                选择新整合包并升级
+              </button>
+            </div>
+          </div>
+          <div className="field-desc" style={{ marginBottom: 10 }}>
+            保留世界存档、游戏设置与自行安装的模组，替换版本核心与整合包自带内容；升级前自动生成完整实例备份。
+          </div>
+
+          <div className="field">
+            <div className="field-label">导出实例包</div>
+            <div className="field-body">
+              <button
+                className={`btn sm${includeSaves ? ' primary' : ''}`}
+                onClick={() => setIncludeSaves((value) => !value)}
+              >
+                <Icon name={includeSaves ? 'check' : 'minus'} size={13} />
+                {includeSaves ? '包含世界存档' : '不包含世界存档'}
+              </button>
+              <button className="btn sm" disabled={!!busy} onClick={() => void exportPackage()}>
+                <Icon name="file" size={13} />
+                导出实例包
+              </button>
+            </div>
+          </div>
+          <div className="field-desc" style={{ marginBottom: 10 }}>
+            标准格式 zip：instance.json 清单 + version/ 核心与配置 + game/ 模组与存档，可直接发给他人导入。
+          </div>
+
+          <div className="field">
+            <div className="field-label">磁盘占用</div>
+            <div className="field-body">
+              <button className="btn sm" disabled={loadingUsage} onClick={() => void loadUsage()}>
+                <Icon name="refresh" size={13} className={loadingUsage ? 'spin' : undefined} />
+                重新统计
+              </button>
+              {usage && <span className="muted">当前实例 {formatBytes(instanceTotal)}</span>}
+            </div>
+          </div>
+
+          {usage && (
+            <>
+              <div className="field-desc">游戏目录总计 {formatBytes(usage.total)}</div>
+              <div className="list" style={{ marginTop: 6 }}>
+                {usage.parts.map((part) => (
+                  <div key={part.key} className="row-card" style={{ padding: '8px 12px' }}>
+                    <div className="row-main">
+                      <div className="row-name">{part.label}</div>
+                    </div>
+                    <span className="muted">{formatBytes(part.size)}</span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="field-desc" style={{ margin: '10px 0 6px' }}>
+                可清理项（作用于游戏目录内全部实例）
+              </div>
+              <div className="list">
+                {cleanable.map((item) => (
+                  <div key={item.kind} className="row-card" style={{ padding: '8px 12px' }}>
+                    <div className="row-main">
+                      <div className="row-name">{item.label}</div>
+                      <div className="row-meta">
+                        <span>{formatBytes(item.size)}</span>
+                      </div>
+                    </div>
+                    <button
+                      className="btn sm danger"
+                      disabled={item.size === 0 || busy === 'clean'}
+                      onClick={() => void clean([item.kind], item.label)}
+                    >
+                      清理
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="modal-foot">
+          <div style={{ flex: 1 }} />
+          <button className="btn" onClick={onClose}>
+            关闭
+          </button>
+        </div>
+      </div>
+    </Mask>
   )
 }
 

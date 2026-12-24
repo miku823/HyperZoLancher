@@ -89,6 +89,10 @@ import {
 } from './core/modUpdatePolicy'
 import { downloadJavaRuntime } from './core/javaDownload'
 import { listSaves, backupSave, listBackups, restoreBackup, deleteBackup, backupRoot } from './core/saves'
+import { upgradeModpack } from './core/modpackUpgrade'
+import { exportInstancePackage, importInstancePackage } from './core/instancePackage'
+import { checkSaveHealth } from './core/saveHealth'
+import { scanDiskUsage, cleanDisk, formatSize } from './core/diskUsage'
 import { diagnose, exportBundle } from './core/crash'
 import { log, setLogSink } from './core/log'
 import type {
@@ -1795,6 +1799,132 @@ function registerIpc() {
     await shell.openPath(instanceBackupRoot())
   })
 
+  /** 用新整合包升级实例：升级前后都保留可回退的数据 */
+  const runModpackUpgrade = async (filePath: string, versionId?: string) => {
+    const id = versionId || loadConfig().selectedVersion
+    if (!id) return { ok: false, message: '请先选择要升级的实例' }
+    return runDownloadTask('modpack', `升级整合包 ${id}`, async (signal) => {
+      try {
+        const args = healthArgs(id)
+        const cfg = loadConfig()
+        const result = await upgradeModpack({
+          filePath,
+          rootDir: args.rootDir,
+          versionId: id,
+          instanceDir: args.instanceDir,
+          javaPath: cfg.javaPath || undefined,
+          source: cfg.downloadSource,
+          onProgress: sendProgress,
+          signal,
+        })
+        return { ok: result.ok, message: result.message, id: result.versionId }
+      } catch (err) {
+        const cancelled = cancelledResult(err)
+        if (cancelled) return cancelled
+        log('error', `整合包升级失败：${(err as Error).message}`)
+        return { ok: false, message: `升级失败：${(err as Error).message}` }
+      }
+    })
+  }
+
+  ipcMain.handle('instances:upgrade', async (_e, versionId?: string) => {
+    const picked = await dialog.showOpenDialog(mainWindow!, {
+      title: '选择用于升级的新整合包',
+      filters: [{ name: 'Minecraft 整合包', extensions: ['mrpack', 'zip'] }],
+      properties: ['openFile'],
+    })
+    if (picked.canceled || !picked.filePaths[0]) return { ok: false, message: '已取消升级' }
+    return runModpackUpgrade(picked.filePaths[0], versionId)
+  })
+
+  ipcMain.handle(
+    'instances:upgradeFile',
+    async (_e, filePath: string, versionId?: string) => {
+      if (!filePath || !fs.existsSync(filePath)) {
+        return { ok: false, message: '找不到整合包文件' }
+      }
+      if (!/\.(mrpack|zip)$/i.test(filePath)) {
+        return { ok: false, message: '仅支持 .mrpack 或 .zip 整合包' }
+      }
+      return runModpackUpgrade(filePath, versionId)
+    },
+  )
+
+  ipcMain.handle(
+    'instances:exportPackage',
+    async (_e, versionId?: string, includeSaves?: boolean) => {
+      const id = versionId || loadConfig().selectedVersion
+      if (!id) return { ok: false, message: '请先选择要导出的实例' }
+      const args = healthArgs(id)
+      const stamp = new Date().toISOString().slice(0, 10)
+      const picked = await dialog.showSaveDialog(mainWindow!, {
+        title: '导出实例包',
+        defaultPath: path.join(args.rootDir, `${id}-实例包-${stamp}.zip`),
+        filters: [{ name: '实例包', extensions: ['zip'] }],
+      })
+      if (picked.canceled || !picked.filePath) return { ok: false, message: '已取消导出' }
+      try {
+        const info = exportInstancePackage({
+          rootDir: args.rootDir,
+          versionId: id,
+          instanceDir: args.instanceDir,
+          file: picked.filePath,
+          includeSaves: !!includeSaves,
+        })
+        return {
+          ok: true,
+          message: `已导出实例包（${formatSize(info.size)}${includeSaves ? '，含世界存档' : ''}）`,
+          file: info.file,
+        }
+      } catch (err) {
+        log('error', `导出实例包失败：${(err as Error).message}`)
+        return { ok: false, message: `导出失败：${(err as Error).message}` }
+      }
+    },
+  )
+
+  ipcMain.handle('instances:importPackage', async (_e, targetVersionId?: string) => {
+    const picked = await dialog.showOpenDialog(mainWindow!, {
+      title: '导入实例包',
+      filters: [{ name: '实例包', extensions: ['zip'] }],
+      properties: ['openFile'],
+    })
+    if (picked.canceled || !picked.filePaths[0]) return { ok: false, message: '已取消导入' }
+    try {
+      const cfg = loadConfig()
+      const rootDir = resolveGameDir(cfg.gameDir)
+      const result = importInstancePackage({
+        file: picked.filePaths[0],
+        rootDir,
+        targetVersionId,
+      })
+      if (result.ok && result.versionId) saveConfig({ selectedVersion: result.versionId })
+      return result
+    } catch (err) {
+      log('error', `导入实例包失败：${(err as Error).message}`)
+      return { ok: false, message: `导入失败：${(err as Error).message}` }
+    }
+  })
+
+  // ---- 磁盘占用 ----
+  ipcMain.handle('disk:usage', (_e, versionId?: string) => {
+    const cfg = loadConfig()
+    const rootDir = versionId ? healthArgs(versionId).rootDir : resolveGameDir(cfg.gameDir)
+    return scanDiskUsage({ rootDir, versionId })
+  })
+
+  ipcMain.handle(
+    'disk:clean',
+    (_e, kinds: Array<'logs' | 'crashReports' | 'cache' | 'oldBackups'>, keepBackups?: number) => {
+      const cfg = loadConfig()
+      const rootDir = resolveGameDir(cfg.gameDir)
+      const list = Array.isArray(kinds) ? kinds : []
+      // 游戏运行时不清日志，避免写入中的文件被占用
+      const allowed = isGameRunning() ? list.filter((kind) => kind !== 'logs') : list
+      return cleanDisk({ rootDir, kinds: allowed, keepBackups })
+    },
+  )
+
   // ---- 存档管理 ----
   ipcMain.handle('saves:list', (_e, gameDir?: string, versionId?: string) => {
     const base = gameDir ? resolveGameDir(gameDir) : effectiveGameDirFor(versionId)
@@ -1824,6 +1954,12 @@ function registerIpc() {
     const target = kind === 'backup' ? backupRoot() : path.join(effectiveGameDirFor(), 'saves')
     ensureDir(target)
     await shell.openPath(target)
+  })
+
+  /** 存档体检：损坏区块、异常体积与缺失备份 */
+  ipcMain.handle('saves:health', (_e, gameDir?: string, versionId?: string) => {
+    const base = gameDir ? resolveGameDir(gameDir) : effectiveGameDirFor(versionId)
+    return checkSaveHealth(path.join(base, 'saves'), listBackups())
   })
 
   // ---- 崩溃诊断 ----

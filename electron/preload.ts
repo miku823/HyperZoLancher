@@ -66,6 +66,7 @@ const api: LauncherApi = {
       ipcRenderer.invoke('saves:restore', file, gameDir, versionId),
     removeBackup: (file) => ipcRenderer.invoke('saves:removeBackup', file),
     openDir: (kind) => ipcRenderer.invoke('saves:openDir', kind),
+    health: (gameDir, versionId) => ipcRenderer.invoke('saves:health', gameDir, versionId),
   },
   instances: {
     backup: (versionId) => ipcRenderer.invoke('instances:backup', versionId),
@@ -74,6 +75,16 @@ const api: LauncherApi = {
     import: (targetVersionId) => ipcRenderer.invoke('instances:import', targetVersionId),
     remove: (file) => ipcRenderer.invoke('instances:remove', file),
     openDir: () => ipcRenderer.invoke('instances:openDir'),
+    upgrade: (versionId) => ipcRenderer.invoke('instances:upgrade', versionId),
+    upgradeFile: (filePath, versionId) => ipcRenderer.invoke('instances:upgradeFile', filePath, versionId),
+    exportPackage: (versionId, includeSaves) =>
+      ipcRenderer.invoke('instances:exportPackage', versionId, includeSaves),
+    importPackage: (targetVersionId) =>
+      ipcRenderer.invoke('instances:importPackage', targetVersionId),
+  },
+  disk: {
+    usage: (versionId) => ipcRenderer.invoke('disk:usage', versionId),
+    clean: (kinds, keepBackups) => ipcRenderer.invoke('disk:clean', kinds, keepBackups),
   },
   crash: {
     diagnose: (gameDir, versionId) => ipcRenderer.invoke('crash:diagnose', gameDir, versionId),

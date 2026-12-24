@@ -613,6 +613,104 @@ export interface InstanceBackup {
   time: number
 }
 
+/** 整合包升级结果 */
+export interface ModpackUpgradeResult {
+  ok: boolean
+  message: string
+  versionId?: string
+  /** 升级前自动生成的完整实例备份 */
+  backupFile?: string
+  /** 从旧实例保留的自行安装模组数量 */
+  keptMods?: number
+  /** 新整合包名称 */
+  packName?: string
+}
+
+/** 存档体检发现的单条问题 */
+export interface SaveIssue {
+  level: 'error' | 'warn' | 'info'
+  title: string
+  detail: string
+  /** 修复建议 */
+  suggestion: string
+}
+
+/** 单个存档的体检结果 */
+export interface SaveHealthEntry {
+  id: string
+  name: string
+  path: string
+  size: number
+  lastPlayed: number
+  versionName?: string
+  /** 该存档的整体状态 */
+  status: 'ok' | 'warn' | 'error'
+  issues: SaveIssue[]
+  /** 是否存在对应备份 */
+  hasBackup: boolean
+}
+
+/** 存档体检报告 */
+export interface SaveHealthReport {
+  time: number
+  /** 没有 error 级问题 */
+  ok: boolean
+  entries: SaveHealthEntry[]
+  totalSize: number
+  errorCount: number
+  warnCount: number
+}
+
+/** 导出的实例包信息 */
+export interface InstancePackageInfo {
+  file: string
+  name: string
+  versionId: string
+  mcVersion?: string
+  loader?: string
+  size: number
+  time: number
+}
+
+/** 单个实例的磁盘占用 */
+export interface InstanceDiskUsage {
+  versionId: string
+  total: number
+  mods: number
+  saves: number
+  logs: number
+}
+
+/** 磁盘占用分项 */
+export interface DiskUsagePart {
+  key: string
+  label: string
+  size: number
+}
+
+export type DiskCleanKind = 'logs' | 'crashReports' | 'cache' | 'oldBackups'
+
+/** 磁盘占用报告 */
+export interface DiskUsageReport {
+  time: number
+  gameDir: string
+  total: number
+  parts: DiskUsagePart[]
+  instances: InstanceDiskUsage[]
+  /** 可清理项及其大小 */
+  cleanable: Record<DiskCleanKind, number>
+}
+
+/** 清理结果 */
+export interface DiskCleanResult {
+  ok: boolean
+  message: string
+  /** 释放的字节数 */
+  freed: number
+  /** 各清理项释放的字节数 */
+  detail: Array<{ kind: DiskCleanKind; freed: number }>
+}
+
 export type HealthCheckId = 'java' | 'version' | 'mods' | 'memory' | 'disk'
 export interface HealthCheck {
   id: HealthCheckId
