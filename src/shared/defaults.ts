@@ -41,4 +41,6 @@ export const DEFAULT_CONFIG: LauncherConfig = {
   javaIgnoredPaths: [],
   autoCheckModUpdates: true,
   instanceOrder: [],
+  downloadConcurrency: 3,
+  favorites: [],
 }

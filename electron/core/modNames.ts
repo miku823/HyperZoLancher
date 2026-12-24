@@ -73,6 +73,12 @@ export function withChineseModNames(hits: ResourceHit[], source: ResourceSource)
   })
 }
 
+/** 按平台 slug 查询 MC 百科中文名，供详情页拼装中文简介使用 */
+export function chineseNameFor(slug: string, source: ResourceSource): string {
+  if (!slug) return ''
+  return nameMaps[source].get(slug.toLowerCase()) || ''
+}
+
 /** 中文搜索思路：从 MC 百科中文名找到对应平台 slug，再转为英文搜索词 */
 export function findEnglishModQuery(query: string, source: ResourceSource): string {
   const q = query.trim().toLowerCase()

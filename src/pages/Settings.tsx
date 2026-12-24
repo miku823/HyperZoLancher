@@ -593,6 +593,22 @@ export function Settings() {
                 {sourceTesting ? '测速中…' : '测速并选择最快'}
               </button>
             </Field>
+            <Field label="下载并发上限">
+              <select
+                className="input"
+                value={config.downloadConcurrency}
+                onChange={(e) => saveConfig({ downloadConcurrency: Number(e.target.value) })}
+              >
+                {[1, 2, 3, 4, 6, 8].map((n) => (
+                  <option key={n} value={n}>
+                    {n} 个任务同时下载
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <div className="field-desc">
+              超出上限的下载会进入队列等待，任务中心显示「排队中」，可随时取消排队任务；用于避免多个大文件互相抢占带宽。
+            </div>
             <Field label="网络代理">
               <select
                 className="input"

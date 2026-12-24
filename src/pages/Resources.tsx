@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from '../components/icons'
 import { Mask } from '../components/Mask'
+import { ResourceDetail } from '../components/ResourceDetail'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL, formatDate } from '../utils/format'
 import type {
   DownloadProgress,
+  FavoriteUpdate,
   LocalVersion,
   ModDependency,
+  ResourceFavorite,
   ResourceHit,
   ResourceSource,
   ResourceType,
@@ -121,6 +124,25 @@ const SOURCES: Array<{ key: ResourceSource; label: string }> = [
   { key: 'curseforge', label: 'CurseForge' },
 ]
 
+function favoriteKey(source: ResourceSource, projectId: string): string {
+  return `${source}:${projectId}`
+}
+
+function favoriteToHit(favorite: ResourceFavorite): ResourceHit {
+  return {
+    id: favorite.projectId,
+    slug: favorite.projectId,
+    title: favorite.title,
+    description: '',
+    iconUrl: favorite.iconUrl,
+    downloads: 0,
+    follows: 0,
+    categories: [],
+    versions: [],
+    projectType: favorite.type,
+  }
+}
+
 function formatCount(n: number): string {
   if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`
   if (n >= 1000) return `${Math.round(n / 1000)}K`
@@ -192,12 +214,24 @@ export function Resources() {
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState('')
   const [target, setTarget] = useState<ResourceHit | null>(null)
+  const [detailTarget, setDetailTarget] = useState<{
+    hit: ResourceHit
+    source: ResourceSource
+  } | null>(null)
+  const [view, setView] = useState<'search' | 'favorites'>('search')
+  const [favoritePending, setFavoritePending] = useState('')
+  const [favoriteUpdates, setFavoriteUpdates] = useState<Record<string, FavoriteUpdate>>({})
+  const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const [updateCheckError, setUpdateCheckError] = useState('')
+  const [markingRead, setMarkingRead] = useState(false)
   const [importing, setImporting] = useState(false)
+  const resourcesMounted = useRef(true)
 
   // 模组安装前的目标版本确认
   const [pendingMod, setPendingMod] = useState<{
     hit: ResourceHit
     version: ResourceVersion
+    source: ResourceSource
     candidates: LocalVersion[]
     targetVersionId: string
     dependencies?: ModDependency[]
@@ -205,6 +239,13 @@ export function Resources() {
   } | null>(null)
 
   const [mcVersions, setMcVersions] = useState<string[]>([])
+
+  useEffect(() => {
+    resourcesMounted.current = true
+    return () => {
+      resourcesMounted.current = false
+    }
+  }, [])
 
   /** 大版本列表，例如 1.21、1.20、1.12 */
   const majorVersions = useMemo(() => {
@@ -230,6 +271,10 @@ export function Resources() {
     return hits.filter((hit) => hit.versions.some((v) => isWithinMajor(v, majorVersion)))
   }, [hits, majorFilterActive, majorVersion])
   const hasMore = hits.length < total
+  const favoriteItems = useMemo(
+    () => [...config.favorites].sort((a, b) => b.addedAt - a.addedAt),
+    [config.favorites],
+  )
 
   // 可选游戏版本列表（正式版），默认取当前版本的对应原版版本
   useEffect(() => {
@@ -344,6 +389,135 @@ export function Resources() {
     setLoader('')
   }
 
+  async function toggleFavorite(
+    hit: ResourceHit,
+    favoriteSource: ResourceSource,
+    latestVersion?: ResourceVersion,
+  ) {
+    const key = favoriteKey(favoriteSource, hit.id)
+    if (favoritePending) return
+    setFavoritePending(key)
+    try {
+      const current = useStore.getState().config.favorites
+      const existing = current.some(
+        (item) => item.projectId === hit.id && item.source === favoriteSource,
+      )
+      let next: ResourceFavorite[]
+      if (existing) {
+        next = current.filter(
+          (item) => !(item.projectId === hit.id && item.source === favoriteSource),
+        )
+      } else {
+        let latest = latestVersion
+        if (!latest) {
+          try {
+            const list = await window.api.resources.versions(
+              hit.id,
+              undefined,
+              undefined,
+              favoriteSource,
+            )
+            latest = list[0]
+          } catch {
+            // 收藏不依赖版本接口，暂时无法获取最新版本时留空，等待下次更新检查。
+          }
+        }
+        const favorite: ResourceFavorite = {
+          source: favoriteSource,
+          projectId: hit.id,
+          title: hit.title,
+          type: hit.projectType,
+          iconUrl: hit.iconUrl,
+          addedAt: Date.now(),
+          knownVersionId: latest?.id,
+          knownVersionNumber: latest?.versionNumber,
+        }
+        next = [favorite, ...current]
+      }
+      await saveConfig({ favorites: next })
+      if (resourcesMounted.current) {
+        setFavoriteUpdates((updates) => {
+          const nextUpdates = { ...updates }
+          delete nextUpdates[key]
+          return nextUpdates
+        })
+      }
+      toast(existing ? `已取消收藏《${hit.title}》` : `已收藏《${hit.title}》`, 'success')
+    } catch (err) {
+      toast(`收藏操作失败：${(err as Error).message}`, 'error')
+    } finally {
+      if (resourcesMounted.current) setFavoritePending('')
+    }
+  }
+
+  async function checkFavoriteUpdates() {
+    if (checkingUpdates || favoriteItems.length === 0) return
+    setCheckingUpdates(true)
+    setUpdateCheckError('')
+    try {
+      const results = await window.api.resources.favoritesCheck()
+      if (!resourcesMounted.current) return
+      const next: Record<string, FavoriteUpdate> = {}
+      for (const result of results) {
+        next[favoriteKey(result.source, result.projectId)] = result
+      }
+      setFavoriteUpdates(next)
+      const count = results.filter((item) => item.hasUpdate && !item.error).length
+      toast(count > 0 ? `检查完成，发现 ${count} 个收藏有新版本` : '检查完成，收藏均为最新版本', 'success')
+    } catch (err) {
+      if (!resourcesMounted.current) return
+      const message = (err as Error).message || '检查收藏更新失败，请稍后重试'
+      setUpdateCheckError(message)
+      toast(`检查更新失败：${message}`, 'error')
+    } finally {
+      if (resourcesMounted.current) setCheckingUpdates(false)
+    }
+  }
+
+  async function markAllFavoritesRead() {
+    const readable = Object.values(favoriteUpdates).filter(
+      (item) => !item.error && item.latestVersionId,
+    )
+    if (markingRead || readable.length === 0) return
+    setMarkingRead(true)
+    try {
+      const updateMap = new Map(
+        readable.map((item) => [favoriteKey(item.source, item.projectId), item]),
+      )
+      const current = useStore.getState().config.favorites
+      const next = current.map((favorite) => {
+        const update = updateMap.get(favoriteKey(favorite.source, favorite.projectId))
+        if (!update) return favorite
+        return {
+          ...favorite,
+          knownVersionId: update.latestVersionId,
+          knownVersionNumber: update.latestVersionNumber,
+        }
+      })
+      await saveConfig({ favorites: next })
+      if (resourcesMounted.current) {
+        setFavoriteUpdates((updates) =>
+          Object.fromEntries(
+            Object.entries(updates).map(([key, update]) => [
+              key,
+              updateMap.has(key) ? { ...update, hasUpdate: false } : update,
+            ]),
+          ),
+        )
+      }
+      toast('已将本次检查结果全部标为已读', 'success')
+    } catch (err) {
+      toast(`标记已读失败：${(err as Error).message}`, 'error')
+    } finally {
+      if (resourcesMounted.current) setMarkingRead(false)
+    }
+  }
+
+  function openDetail(hit: ResourceHit, detailSource: ResourceSource) {
+    setTarget(null)
+    setDetailTarget({ hit, source: detailSource })
+  }
+
   async function importModpack() {
     setImporting(true)
     try {
@@ -370,7 +544,11 @@ export function Resources() {
     }
   }
 
-  async function installFromModal(hit: ResourceHit, version: ResourceVersion) {
+  async function installFromModal(
+    hit: ResourceHit,
+    version: ResourceVersion,
+    resourceSource: ResourceSource = source,
+  ) {
     // 只列出与当前 Mod 文件兼容的本地版本，安装目标仍由用户手动选择
     if (hit.projectType === 'mod') {
       if (versions.length === 0) {
@@ -389,17 +567,20 @@ export function Resources() {
       setPendingMod({
         hit,
         version,
+        source: resourceSource,
         candidates,
         targetVersionId: '',
       })
       return
     }
-    await installResource(hit, version)
+    await installResource(hit, version, undefined, [], false, resourceSource)
   }
 
   /** 点击必需前置：收起当前安装窗口，跳转到该前置的下载版本列表 */
   function openDependency(dependency: ModDependency) {
     setPendingMod(null)
+    setDetailTarget(null)
+    setView('search')
     if (dependency.source !== source) setSource(dependency.source)
     setTarget({
       id: dependency.projectId,
@@ -420,6 +601,7 @@ export function Resources() {
     targetVersionId?: string,
     dependencies: ModDependency[] = [],
     replace = false,
+    resourceSource: ResourceSource = source,
   ) {
     setProgress({ stage: 'resource', message: '准备下载…', current: 0, total: 0 })
     try {
@@ -428,7 +610,7 @@ export function Resources() {
         projectId: hit.id,
         versionId: version.id,
         type: hit.projectType,
-        source,
+        source: resourceSource,
         gameVersion: gameVersion || undefined,
         loader: hit.projectType === 'mod' ? loader || undefined : undefined,
         targetVersionId,
@@ -482,7 +664,9 @@ export function Resources() {
       <div className="page-header">
         <div>
           <div className="page-title">资源下载</div>
-          <div className="page-subtitle">{subtitle}</div>
+          <div className="page-subtitle">
+            {view === 'favorites' ? `共 ${favoriteItems.length} 个收藏资源` : subtitle}
+          </div>
         </div>
         <div className="page-header-actions">
           <button className="btn" disabled={importing || !!progress} onClick={importModpack}>
@@ -495,6 +679,23 @@ export function Resources() {
         </div>
       </div>
 
+      <div className="tabs fav-view-tabs">
+        <button
+          className={`tab${view === 'search' ? ' active' : ''}`}
+          onClick={() => setView('search')}
+        >
+          资源搜索
+        </button>
+        <button
+          className={`tab${view === 'favorites' ? ' active' : ''}`}
+          onClick={() => setView('favorites')}
+        >
+          收藏夹{favoriteItems.length > 0 ? ` ${favoriteItems.length}` : ''}
+        </button>
+      </div>
+
+      {view === 'search' ? (
+        <>
       <div className="row" style={{ gap: 8, alignItems: 'center', marginBottom: 8 }}>
         <span className="muted" style={{ fontSize: 12, marginRight: 2 }}>资源来源</span>
         {SOURCES.map((s) => (
@@ -672,7 +873,12 @@ export function Resources() {
       ) : (
         <>
           <div className="list">
-            {visibleHits.map((hit) => (
+            {visibleHits.map((hit) => {
+              const favorited = favoriteItems.some(
+                (item) => item.projectId === hit.id && item.source === source,
+              )
+              const key = favoriteKey(source, hit.id)
+              return (
               <div key={hit.id} className="row-card">
                 {hit.iconUrl ? (
                   <img className="res-icon" src={hit.iconUrl} alt="" />
@@ -683,12 +889,17 @@ export function Resources() {
                 )}
                 <div className="row-main">
                   <div className="row-name">
-                    {hit.projectType === 'mod' &&
+                    <button
+                      className="fav-title-link"
+                      title={`查看《${hit.title}》详情`}
+                      onClick={() => openDetail(hit, source)}
+                    >
+                      {hit.projectType === 'mod' &&
                       hit.chineseName &&
-                      modChineseTitle(hit.chineseName) !== hit.title && (
-                        <span>{modChineseTitle(hit.chineseName)} · </span>
-                      )}
-                    {hit.title}
+                      modChineseTitle(hit.chineseName) !== hit.title
+                        ? `${modChineseTitle(hit.chineseName)} · ${hit.title}`
+                        : hit.title}
+                    </button>
                     {hit.author && <span className="tag">{hit.author}</span>}
                   </div>
                   <div className="res-desc">{hit.description}</div>
@@ -702,13 +913,30 @@ export function Resources() {
                   </div>
                 </div>
                 <div className="row-actions" style={{ opacity: 1 }}>
+                  <button
+                    className={`btn sm${favorited ? ' primary' : ''}`}
+                    disabled={!!favoritePending}
+                    title={favorited ? '取消收藏' : '收藏资源'}
+                    onClick={() => void toggleFavorite(hit, source)}
+                  >
+                    {favoritePending === key ? (
+                      <Icon name="refresh" size={13} className="spin" />
+                    ) : (
+                      <Icon name="pin" size={13} filled={favorited} />
+                    )}
+                    {favorited ? '已收藏' : '收藏'}
+                  </button>
+                  <button className="btn sm" onClick={() => openDetail(hit, source)}>
+                    详情
+                  </button>
                   <button className="btn sm primary" onClick={() => setTarget(hit)}>
                     <Icon name="download" size={13} />
                     安装
                   </button>
                 </div>
               </div>
-            ))}
+              )
+            })}
           </div>
           {hasMore && (
             <div className="row" style={{ justifyContent: 'center', marginTop: 12 }}>
@@ -720,6 +948,133 @@ export function Resources() {
           )}
         </>
       )}
+        </>
+      ) : (
+        <div className="fav-view">
+          <div className="fav-toolbar">
+            <div className="fav-toolbar-text">
+              收藏会保存到本地配置，可随时检查最新版本。
+            </div>
+            <div className="fav-toolbar-actions">
+              <button
+                className="btn sm"
+                disabled={
+                  markingRead ||
+                  checkingUpdates ||
+                  !Object.values(favoriteUpdates).some((item) => !item.error && item.latestVersionId)
+                }
+                onClick={() => void markAllFavoritesRead()}
+              >
+                {markingRead ? (
+                  <Icon name="refresh" size={13} className="spin" />
+                ) : (
+                  <Icon name="check" size={13} />
+                )}
+                {markingRead ? '正在保存…' : '全部标为已读'}
+              </button>
+              <button
+                className="btn sm primary"
+                disabled={checkingUpdates || markingRead || favoriteItems.length === 0}
+                onClick={() => void checkFavoriteUpdates()}
+              >
+                <Icon name="refresh" size={13} className={checkingUpdates ? 'spin' : undefined} />
+                {checkingUpdates ? '正在检查…' : '检查更新'}
+              </button>
+            </div>
+          </div>
+
+          {updateCheckError && (
+            <div className="fav-check-error">
+              <Icon name="alert" size={14} />
+              <span>{updateCheckError}</span>
+              <button className="btn sm" onClick={() => void checkFavoriteUpdates()}>
+                重试
+              </button>
+            </div>
+          )}
+
+          {favoriteItems.length === 0 ? (
+            <div className="empty">
+              <div className="empty-icon">
+                <Icon name="pin" size={24} />
+              </div>
+              <div className="empty-title">收藏夹还是空的</div>
+              <div className="empty-desc">在资源搜索中点击“收藏”，常用资源就会显示在这里。</div>
+              <button className="btn primary" onClick={() => setView('search')}>
+                去搜索资源
+              </button>
+            </div>
+          ) : (
+            <div className="list fav-list">
+              {favoriteItems.map((favorite) => {
+                const key = favoriteKey(favorite.source, favorite.projectId)
+                const update = favoriteUpdates[key]
+                const showUpdate =
+                  update?.hasUpdate && update.latestVersionId !== favorite.knownVersionId
+                return (
+                  <div className="row-card fav-item" key={key}>
+                    {favorite.iconUrl ? (
+                      <img className="res-icon" src={favorite.iconUrl} alt="" />
+                    ) : (
+                      <div className="res-icon res-fallback">
+                        <Icon name={favorite.type === 'modpack' ? 'cube' : 'puzzle'} size={18} />
+                      </div>
+                    )}
+                    <div className="row-main fav-item-main">
+                      <div className="row-name fav-item-title">
+                        <button
+                          className="fav-title-link"
+                          title={`查看《${favorite.title}》详情`}
+                          onClick={() => openDetail(favoriteToHit(favorite), favorite.source)}
+                        >
+                          {favorite.title}
+                        </button>
+                        {showUpdate && (
+                          <span className="fav-update-badge">
+                            新版本 {update.latestVersionNumber}
+                          </span>
+                        )}
+                        {update?.error && (
+                          <span className="fav-item-error" title={update.error}>
+                            检查失败
+                          </span>
+                        )}
+                      </div>
+                      <div className="row-meta fav-item-meta">
+                        <span>{favorite.source === 'curseforge' ? 'CurseForge' : 'Modrinth'}</span>
+                        <span>{TABS.find((item) => item.key === favorite.type)?.label || favorite.type}</span>
+                        <span>已记录版本 {favorite.knownVersionNumber || '未知'}</span>
+                      </div>
+                    </div>
+                    <div className="row-actions fav-item-actions">
+                      <button
+                        className="btn sm"
+                        disabled={!!favoritePending}
+                        onClick={() =>
+                          void toggleFavorite(favoriteToHit(favorite), favorite.source)
+                        }
+                      >
+                        {favoritePending === key ? (
+                          <Icon name="refresh" size={13} className="spin" />
+                        ) : (
+                          <Icon name="pin" size={13} filled />
+                        )}
+                        取消收藏
+                      </button>
+                      <button
+                        className="btn sm primary"
+                        onClick={() => openDetail(favoriteToHit(favorite), favorite.source)}
+                      >
+                        打开详情
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {target && (
         <VersionModal
@@ -730,6 +1085,25 @@ export function Resources() {
           loader={loader}
           onClose={() => setTarget(null)}
           onInstall={(v) => installFromModal(target, v)}
+        />
+      )}
+
+      {detailTarget && (
+        <ResourceDetail
+          hit={detailTarget.hit}
+          source={detailTarget.source}
+          isFavorite={favoriteItems.some(
+            (item) =>
+              item.projectId === detailTarget.hit.id && item.source === detailTarget.source,
+          )}
+          favoritePending={
+            favoritePending === favoriteKey(detailTarget.source, detailTarget.hit.id)
+          }
+          onToggleFavorite={toggleFavorite}
+          onInstall={(version) =>
+            installFromModal(detailTarget.hit, version, detailTarget.source)
+          }
+          onClose={() => setDetailTarget(null)}
         />
       )}
 
@@ -764,7 +1138,7 @@ export function Resources() {
                   projectId: pending.hit.id,
                   versionId: pending.version.id,
                   type: 'mod',
-                  source,
+                  source: pending.source,
                   gameVersion: gameVersion || undefined,
                   loader: loader || undefined,
                   targetVersionId,
@@ -787,6 +1161,7 @@ export function Resources() {
               targetVersionId,
               pending.dependencies,
               mode === 'replace',
+              pending.source,
             )
           }}
         />

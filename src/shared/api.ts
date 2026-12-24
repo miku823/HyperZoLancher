@@ -28,6 +28,8 @@ import type {
   CrashReport,
   ModDependency,
   DownloadTask,
+  FavoriteUpdate,
+  ResourceDetail,
   InstanceBackup,
   HealthReport,
   HealthCheckId,
@@ -202,6 +204,12 @@ export interface LauncherApi {
     dependencies(args: ResourceInstallArgs): Promise<ModDependency[]>
     /** 校验 CurseForge API Key 是否有效 */
     verifyKey(key: string): Promise<OpResult>
+    /** 资源详情：简介正文、截图与外部链接 */
+    detail(projectId: string, source?: ResourceSource, type?: ResourceType): Promise<ResourceDetail>
+    /** CurseForge 单版本更新日志；Modrinth 的日志随版本列表返回 */
+    changelog(projectId: string, versionId: string, source?: ResourceSource): Promise<string>
+    /** 检查收藏资源是否有新版本 */
+    favoritesCheck(): Promise<FavoriteUpdate[]>
   }
   modpack: {
     /** 弹出文件选择框并导入整合包（.mrpack / .zip） */

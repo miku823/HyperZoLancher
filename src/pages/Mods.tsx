@@ -17,7 +17,7 @@ const EMPTY: Record<ModTab, { title: string; desc: string }> = {
   all: { title: '没有模组', desc: '把 .jar 格式的模组文件放进 mods 目录后点击刷新即可看到。' },
   enabled: { title: '没有已启用的模组', desc: '在「全部」或「未启用」中打开开关即可启用模组。' },
   disabled: { title: '没有未启用的模组', desc: '关闭开关的模组会出现在这里，文件只会改后缀，不会被删除。' },
-  updatable: { title: '没有可更新的模组', desc: '已安装的模组都是最新版本，或未收录在 Modrinth 中无法检测。' },
+  updatable: { title: '没有可更新的模组', desc: '已安装的模组都是最新版本，或未收录在 Modrinth / CurseForge 中无法检测。' },
 }
 
 /** 更新检测节流：同一实例 10 分钟内且 Mod 文件未变化时直接复用结果 */
@@ -446,6 +446,11 @@ export function Mods() {
                         {m.displayName}
                         {!m.enabled && <span className="tag">已禁用</span>}
                         {m.update && <span className="tag primary">可更新</span>}
+                        {m.update?.source === 'curseforge' && (
+                          <span className="tag" title="该更新由 CurseForge 指纹反查得到">
+                            CurseForge
+                          </span>
+                        )}
                         {policy?.mode === 'lock' && <span className="tag">已锁定</span>}
                         {policy?.mode === 'ignore' && (
                           <span className="tag" title="已忽略该版本，出现更新的版本会重新提示">

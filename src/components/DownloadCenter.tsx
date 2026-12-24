@@ -6,6 +6,7 @@ import { downloadDetail, downloadPercent, formatBytes } from '../utils/format'
 import type { DownloadTask, DownloadTaskKind, DownloadTaskStatus } from '../shared/types'
 
 const STATUS: Record<DownloadTaskStatus, string> = {
+  queued: '排队中',
   running: '下载中',
   paused: '已暂停',
   completed: '已完成',
@@ -37,6 +38,7 @@ export function DownloadCenter() {
   }, [])
 
   const active = tasks.filter((task) => task.status === 'running' || task.status === 'paused')
+  const queued = tasks.filter((task) => task.status === 'queued')
   const failed = tasks.filter((task) => task.status === 'failed')
   const paused = tasks.filter((task) => task.status === 'paused')
   const completed = tasks.filter((task) => task.status === 'completed')
@@ -51,8 +53,10 @@ export function DownloadCenter() {
     tasks.length === 0
       ? '暂无下载任务'
       : active.length > 0
-        ? `${active.length} 项进行中 · ${overallPercent}%`
-        : failed.length > 0
+        ? `${active.length} 项进行中 · ${overallPercent}%${queued.length ? ` · ${queued.length} 项排队` : ''}`
+        : queued.length > 0
+          ? `${queued.length} 项排队等待`
+          : failed.length > 0
           ? `${failed.length} 项失败`
           : `${completed.length} 项已完成`
 
@@ -124,7 +128,7 @@ export function DownloadCenter() {
                   全部继续
                 </button>
               )}
-              {active.length > 0 && (
+              {(active.length > 0 || queued.length > 0) && (
                 <button
                   className="btn sm danger"
                   title="取消全部下载"
@@ -236,7 +240,7 @@ export function DownloadCenter() {
                             继续
                           </button>
                         )}
-                        {(running || pausedTask) && (
+                        {(running || pausedTask || task.status === 'queued') && (
                           <button
                             className="dc-action"
                             onClick={() => void window.api.download.cancel(task.id)}

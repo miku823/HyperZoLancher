@@ -14,6 +14,7 @@ import type {
   ModUpdatePolicy,
 } from '../../src/shared/types'
 import { loadModUpdatePolicies } from './modUpdatePolicy'
+import { cfCheckModUpdate, cfDownloadHeaders } from './curseforge'
 
 interface ModMeta {
   name?: string
@@ -449,6 +450,7 @@ async function findModUpdate(mod: ModFile): Promise<ModUpdate | null> {
     loaders: latest.loaders || [],
     fileName: file.filename,
     url: file.url,
+    source: 'modrinth',
   }
 }
 
@@ -467,7 +469,22 @@ export async function checkModUpdates(mods: ModFile[]): Promise<Record<string, M
       // 已锁定更新的 Mod 不再参与检测
       if (policy?.mode === 'lock') continue
       try {
-        const update = await findModUpdate(mod)
+        // 先走 Modrinth；未收录的 Mod 再用 Jar 指纹到 CurseForge 反查
+        let update: ModUpdate | null = null
+        let failed = false
+        try {
+          update = await findModUpdate(mod)
+        } catch {
+          failed = true
+        }
+        if (!update) {
+          try {
+            update = await cfCheckModUpdate(mod.path)
+            failed = false
+          } catch {
+            if (failed) errors++
+          }
+        }
         if (!update) continue
         // 已忽略该候选版本时跳过；出现更新的版本仍会提示
         if (policy?.mode === 'ignore' && policy.versionId === update.versionId) continue
@@ -481,7 +498,7 @@ export async function checkModUpdates(mods: ModFile[]): Promise<Record<string, M
   await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker))
   if (!mods.length) return result
   if (errors === mods.length && !Object.keys(result).length) {
-    throw new Error('无法连接 Modrinth，请检查网络后重试')
+    throw new Error('无法连接 Modrinth / CurseForge，请检查网络后重试')
   }
   return result
 }
@@ -511,7 +528,7 @@ export async function updateMod(
       tmp,
       3,
       300000,
-      undefined,
+      update.source === 'curseforge' ? cfDownloadHeaders() : undefined,
       (done, total, speed) => {
         onProgress?.({
           stage: 'resource',

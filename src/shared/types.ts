@@ -119,6 +119,46 @@ export interface LauncherConfig {
   autoCheckModUpdates: boolean
   /** 版本列表的自定义排序，版本 ID 按数组顺序靠前 */
   instanceOrder: string[]
+  /** 同时执行的下载任务上限，超出后排队 */
+  downloadConcurrency: number
+  /** 收藏的资源（模组、整合包等） */
+  favorites: ResourceFavorite[]
+}
+
+/** 收藏的资源条目 */
+export interface ResourceFavorite {
+  source: ResourceSource
+  projectId: string
+  title: string
+  type: ResourceType
+  iconUrl?: string
+  addedAt: number
+  /** 收藏或标记已读时记录的最新版本，用于更新提醒 */
+  knownVersionId?: string
+  knownVersionNumber?: string
+}
+
+/** 收藏资源的更新提醒结果 */
+export interface FavoriteUpdate {
+  projectId: string
+  source: ResourceSource
+  latestVersionId: string
+  latestVersionNumber: string
+  datePublished: string
+  /** 与记录的版本不同，视为有更新 */
+  hasUpdate: boolean
+  error?: string
+}
+
+/** 资源详情：正文、截图与外部链接 */
+export interface ResourceDetail {
+  hit: ResourceHit
+  /** 纯文本简介（Markdown / HTML 已转为纯文本，避免注入） */
+  body: string
+  gallery: Array<{ url: string; title?: string }>
+  url?: string
+  /** 简介来源：mcmod 表示中文简介来自 MC 百科，platform 为资源站原文 */
+  bodySource?: 'mcmod' | 'platform'
 }
 
 export type ProxyMode = 'system' | 'custom' | 'off'
@@ -236,6 +276,8 @@ export interface ModUpdate {
   loaders: string[]
   fileName: string
   url: string
+  /** 更新来源，CurseForge 的下载需要附带 API Key */
+  source?: ResourceSource
 }
 
 export interface ModFile {
@@ -387,6 +429,8 @@ export interface ResourceVersion {
   datePublished: string
   downloads: number
   dependencies?: ResourceDependencyRef[]
+  /** 该版本的更新日志（Modrinth 直接提供，CurseForge 按需单独获取） */
+  changelog?: string
 }
 
 /** 安装模组前解析出的前置依赖及兼容文件 */
@@ -463,7 +507,7 @@ export interface CrashReport {
   logFile?: string
 }
 
-export type DownloadTaskStatus = 'running' | 'paused' | 'completed' | 'failed' | 'cancelled'
+export type DownloadTaskStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled'
 export type DownloadTaskKind =
   | 'version'
   | 'resource'

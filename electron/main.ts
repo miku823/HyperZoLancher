@@ -10,9 +10,10 @@ import { resolvePublishedCoreVersions } from './core/coreVersion'
 import { detectJava, probeJava, pickJava, requiredJavaMajor } from './core/java'
 import { installVersion, installFabric, installQuilt, fetchQuiltLoaders, fetchRemoteManifest, fetchJson, hosts } from './core/download'
 import { fetchForgeVersions, fetchNeoForgeVersions, installForge, installNeoForge } from './core/loaders'
-import { searchResources, fetchResourceVersions, downloadResourceFile } from './core/modrinth'
-import { cfSearch, cfVersions, cfDownloadResource, verifyCurseForgeApiKey } from './core/curseforge'
-import { withChineseModNames, findEnglishModQuery } from './core/modNames'
+import { searchResources, fetchResourceVersions, downloadResourceFile, fetchResourceDetail } from './core/modrinth'
+import { cfSearch, cfVersions, cfDownloadResource, verifyCurseForgeApiKey, cfDetail, cfChangelog } from './core/curseforge'
+import { withChineseModNames, findEnglishModQuery, chineseNameFor } from './core/modNames'
+import { mcmodIntro } from './core/mcmod'
 import { importModpack } from './core/modpack'
 import { launchGame, killGame, isGameRunning, setGameExitHandler, offlineUuid, type LaunchAccount } from './core/launch'
 import { watchGameWindow } from './core/gameWindow'
@@ -54,7 +55,7 @@ import {
 } from './core/instanceBackups'
 import { checkHealth, repairHealth } from './core/health'
 import { applyPortableUpdate, checkLauncherUpdate, downloadUpdate } from './core/update'
-import type { Account, ResourceSource, ResourceType } from '../src/shared/types'
+import type { Account, FavoriteUpdate, ResourceSource, ResourceType } from '../src/shared/types'
 import {
   scanMods,
   toggleMod,
@@ -943,6 +944,83 @@ function registerIpc() {
       }
     },
   )
+
+  ipcMain.handle(
+    'resources:detail',
+    async (_e, projectId: string, source?: ResourceSource, type?: ResourceType) => {
+      const src: ResourceSource = source === 'curseforge' ? 'curseforge' : 'modrinth'
+      const detail =
+        src === 'curseforge' ? await cfDetail(projectId, type || 'mod') : await fetchResourceDetail(projectId)
+      if (detail.hit.projectType !== 'mod') return detail
+      // 补上 MC 百科中文名，并优先用它的中文简介替代英文正文
+      const withName = withChineseModNames([detail.hit], src)[0]
+      const chineseName = withName.chineseName || chineseNameFor(withName.slug, src)
+      const hit = chineseName ? { ...withName, chineseName } : withName
+      try {
+        const intro = await mcmodIntro({ title: hit.title, chineseName })
+        if (!intro) return { ...detail, hit, bodySource: 'platform' }
+        return {
+          ...detail,
+          hit,
+          body: intro.body || detail.body,
+          bodySource: 'mcmod',
+          gallery: [...intro.gallery, ...detail.gallery].slice(0, 10),
+          url: detail.url || intro.url,
+        }
+      } catch (err) {
+        log('warn', `加载 MC 百科简介失败：${(err as Error).message}`)
+        return { ...detail, hit, bodySource: 'platform' }
+      }
+    },
+  )
+
+  ipcMain.handle(
+    'resources:changelog',
+    async (_e, projectId: string, versionId: string, source?: ResourceSource) => {
+      // Modrinth 的更新日志随版本列表返回，这里只服务 CurseForge
+      if (source !== 'curseforge') return ''
+      return cfChangelog(projectId, versionId)
+    },
+  )
+
+  /** 收藏更新提醒：逐个获取最新版本，与收藏时记录的版本比对 */
+  ipcMain.handle('resources:favoritesCheck', async () => {
+    const favorites = loadConfig().favorites || []
+    const results: FavoriteUpdate[] = []
+    const runOne = async (fav: (typeof favorites)[number]): Promise<FavoriteUpdate> => {
+      try {
+        const list =
+          fav.source === 'curseforge'
+            ? await cfVersions(fav.projectId)
+            : await fetchResourceVersions(fav.projectId)
+        const latest = list[0]
+        if (!latest) throw new Error('没有可用版本')
+        return {
+          projectId: fav.projectId,
+          source: fav.source,
+          latestVersionId: latest.id,
+          latestVersionNumber: latest.versionNumber || latest.name,
+          datePublished: latest.datePublished,
+          hasUpdate: fav.knownVersionId ? fav.knownVersionId !== latest.id : true,
+        }
+      } catch (err) {
+        return {
+          projectId: fav.projectId,
+          source: fav.source,
+          latestVersionId: '',
+          latestVersionNumber: '',
+          datePublished: '',
+          hasUpdate: false,
+          error: (err as Error).message,
+        }
+      }
+    }
+    // 每批 4 个，避免一次性打满资源站接口
+    for (let i = 0; i < favorites.length; i += 4) {
+      results.push(...(await Promise.all(favorites.slice(i, i + 4).map(runOne))))
+    }
+    return results
+  })
 
   ipcMain.handle('resources:verifyCfKey', async (_e, key: string) => {
     const result = await verifyCurseForgeApiKey(key)

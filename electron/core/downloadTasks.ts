@@ -4,6 +4,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { beginJob, cancelJob, endJob, isCancelled, pauseJob, resumeJob } from './cancel'
 import { APP_DIR, ensureDir } from './paths'
+import { loadConfig } from './config'
 import type {
   DownloadProgress,
   DownloadTask,
@@ -26,6 +27,46 @@ interface InternalTask {
   task: DownloadTask
   worker: Worker<DownloadTaskResult>
   running: boolean
+  resolve?: (result: DownloadTaskResult) => void
+  reject?: (err: unknown) => void
+}
+
+/** 下载队列：超出并发上限的任务排队等待 */
+const queue: InternalTask[] = []
+let activeCount = 0
+
+function concurrencyLimit(): number {
+  const n = Number(loadConfig().downloadConcurrency)
+  return Number.isFinite(n) && n > 0 ? Math.min(8, Math.floor(n)) : 3
+}
+
+function pump(): void {
+  while (activeCount < concurrencyLimit() && queue.length) {
+    const item = queue.shift()!
+    // 排队期间被取消的任务直接结束，不占用并发额度
+    if (item.task.status === 'cancelled') {
+      item.resolve?.({ ok: false, message: '已取消下载', cancelled: true })
+      continue
+    }
+    activeCount++
+    execute(item)
+      .then(item.resolve, item.reject)
+      .finally(() => {
+        activeCount--
+        pump()
+      })
+  }
+}
+
+/** 进入下载队列，返回任务最终结果 */
+function schedule(item: InternalTask): Promise<DownloadTaskResult> {
+  const promise = new Promise<DownloadTaskResult>((resolve, reject) => {
+    item.resolve = resolve
+    item.reject = reject
+  })
+  queue.push(item)
+  pump()
+  return promise
 }
 
 const tasks = new Map<string, InternalTask>()
@@ -79,7 +120,8 @@ export function loadPersistedDownloadTasks(): void {
   }
   for (const record of records) {
     if (!record?.id || tasks.has(record.id)) continue
-    const interrupted = record.status === 'running' || record.status === 'paused'
+    const interrupted =
+      record.status === 'running' || record.status === 'paused' || record.status === 'queued'
     // 有重放描述符的任务可以在重启后继续下载，其余只能重新发起
     const resumable = interrupted && !!record.restore
     const task: DownloadTask = {
@@ -214,8 +256,8 @@ export function runDownloadTask<T extends DownloadTaskResult>(
       id: randomUUID(),
       kind,
       title,
-      status: 'running',
-      progress: { stage: 'prepare', message: '准备下载…', current: 0, total: 0 },
+      status: 'queued',
+      progress: { stage: 'prepare', message: '排队等待下载…', current: 0, total: 0 },
       createdAt: now,
       updatedAt: now,
       ...(restore ? { restore } : {}),
@@ -224,7 +266,8 @@ export function runDownloadTask<T extends DownloadTaskResult>(
     running: false,
   }
   tasks.set(item.task.id, item)
-  return execute(item)
+  emit()
+  return schedule(item) as Promise<T>
 }
 
 export function pauseDownloadTask(id: string): boolean {
@@ -251,7 +294,18 @@ export function cancelDownloadTask(id?: string): boolean {
   const item = id
     ? tasks.get(id)
     : [...tasks.values()].reverse().find((entry) => entry.running)
-  if (!item?.running) return false
+  if (!item?.running) {
+    // 排队中的任务尚未占用并发，可直接标记取消
+    if (item && item.task.status === 'queued') {
+      item.task.status = 'cancelled'
+      item.task.message = '已取消下载'
+      item.task.updatedAt = Date.now()
+      item.task.progress = { ...item.task.progress, stage: 'cancelled', message: '已取消下载' }
+      emit()
+      return true
+    }
+    return false
+  }
   const cancelled = cancelJob(item.task.id)
   if (cancelled) {
     item.task.status = 'cancelled'
@@ -269,7 +323,10 @@ export function retryDownloadTask(id: string): Promise<DownloadTaskResult> | nul
   }
   // 上次运行恢复的记录只有在带有重放描述符时才能继续
   if (item.task.restored && !item.task.restore) return null
-  return execute(item)
+  item.task.status = 'queued'
+  item.task.message = '排队等待下载…'
+  emit()
+  return schedule(item)
 }
 
 export function pauseAllDownloadTasks(): number {
@@ -291,7 +348,7 @@ export function resumeAllDownloadTasks(): number {
 export function cancelAllDownloadTasks(): number {
   let count = 0
   for (const item of tasks.values()) {
-    if (item.running && cancelDownloadTask(item.task.id)) count++
+    if ((item.running || item.task.status === 'queued') && cancelDownloadTask(item.task.id)) count++
   }
   return count
 }
@@ -299,7 +356,7 @@ export function cancelAllDownloadTasks(): number {
 export function clearFinishedDownloadTasks(): number {
   let count = 0
   for (const [id, item] of tasks) {
-    if (item.running) continue
+    if (item.running || item.task.status === 'queued') continue
     tasks.delete(id)
     count++
   }

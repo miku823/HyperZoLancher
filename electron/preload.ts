@@ -91,6 +91,11 @@ const api: LauncherApi = {
     install: (args) => ipcRenderer.invoke('resources:install', args),
     dependencies: (args) => ipcRenderer.invoke('resources:dependencies', args),
     verifyKey: (key) => ipcRenderer.invoke('resources:verifyCfKey', key),
+    detail: (projectId, source, type) =>
+      ipcRenderer.invoke('resources:detail', projectId, source, type),
+    changelog: (projectId, versionId, source) =>
+      ipcRenderer.invoke('resources:changelog', projectId, versionId, source),
+    favoritesCheck: () => ipcRenderer.invoke('resources:favoritesCheck'),
   },
   modpack: {
     import: (gameDir, fallbackVersionId) =>

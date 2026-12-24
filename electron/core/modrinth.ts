@@ -7,6 +7,7 @@ import type {
   ResourceDependencyRef,
   ResourceFile,
   ResourceHit,
+  ResourceDetail,
   ResourceSearchResult,
   ResourceType,
   ResourceVersion,
@@ -71,6 +72,7 @@ interface RawVersion {
   loaders: string[]
   downloads: number
   date_published: string
+  changelog?: string
   dependencies?: RawDependency[]
   files: Array<{
     url: string
@@ -96,6 +98,7 @@ function mapVersion(v: RawVersion): ResourceVersion {
     files,
     datePublished: v.date_published,
     downloads: v.downloads || 0,
+    changelog: v.changelog || undefined,
     dependencies: (v.dependencies || []).map((d) => ({
       projectId: d.project_id || '',
       versionId: d.version_id || undefined,
@@ -141,6 +144,44 @@ export async function searchResources(opts: {
   })
   const data = await api<{ hits: RawHit[]; total_hits: number }>(`${API}/search?${params}`)
   return { hits: (data.hits || []).map(mapHit), total: data.total_hits || 0 }
+}
+
+/** 获取 Modrinth 项目详情：正文简介、截图与外部链接 */
+export async function fetchResourceDetail(projectId: string): Promise<ResourceDetail> {
+  interface RawProject {
+    id: string
+    slug?: string
+    title: string
+    description: string
+    body?: string
+    icon_url?: string | null
+    downloads?: number
+    followers?: number
+    categories?: string[]
+    versions?: string[]
+    project_type?: string
+    gallery?: Array<{ url: string; title?: string }>
+  }
+  const p = await api<RawProject>(`${API}/project/${encodeURIComponent(projectId)}`)
+  const type = (p.project_type as ResourceType) || 'mod'
+  return {
+    hit: {
+      id: p.id || projectId,
+      slug: p.slug || p.id || projectId,
+      title: p.title,
+      description: p.description,
+      iconUrl: p.icon_url || undefined,
+      downloads: p.downloads || 0,
+      follows: p.followers || 0,
+      categories: p.categories || [],
+      versions: p.versions || [],
+      projectType: type,
+    },
+    // 正文是 Markdown，界面按纯文本展示，不注入 HTML
+    body: (p.body || p.description || '').trim(),
+    gallery: (p.gallery || []).filter((g) => g.url).map((g) => ({ url: g.url, title: g.title })),
+    url: `https://modrinth.com/${type}/${p.slug || p.id || projectId}`,
+  }
 }
 
 /** 获取某个资源的版本列表，可按游戏版本 / 加载器过滤 */

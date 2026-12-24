@@ -1,4 +1,5 @@
 import path from 'node:path'
+import fs from 'node:fs'
 import { ensureDir } from './paths'
 import { downloadFile } from './download'
 import { loadConfig } from './config'
@@ -6,7 +7,9 @@ import { httpFetch } from './http'
 import { log } from './log'
 import type {
   DownloadProgress,
+  ModUpdate,
   ResourceDependencyRef,
+  ResourceDetail,
   ResourceFile,
   ResourceHit,
   ResourceSearchResult,
@@ -48,6 +51,8 @@ interface CfMod {
   authors?: Array<{ name: string }>
   categories?: Array<{ name: string }>
   latestFilesIndexes?: Array<{ gameVersion?: string; modLoader?: number }>
+  links?: { websiteUrl?: string }
+  screenshots?: Array<{ title?: string; url?: string; thumbnailUrl?: string }>
 }
 
 interface CfFile {
@@ -61,6 +66,8 @@ interface CfFile {
   downloadUrl?: string | null
   gameVersions?: string[]
   isAvailable?: boolean
+  /** 1 正式版 / 2 测试版 / 3 Alpha */
+  releaseType?: number
   dependencies?: Array<{ modId: number; relationType: number }>
 }
 
@@ -363,5 +370,150 @@ export async function verifyCurseForgeApiKey(key: string): Promise<{ ok: boolean
     return { ok: false, message: `验证失败：HTTP ${res.status}` }
   } catch (err) {
     return { ok: false, message: `无法连接 CurseForge：${(err as Error).message}` }
+  }
+}
+
+/** POST 请求（指纹反查等），与 apiFull 一样按顺序尝试官方与镜像 */
+async function apiPost<T>(pathAndQuery: string, payload: unknown): Promise<T> {
+  const { bases, key } = apiConfig()
+  let lastErr: unknown = null
+  for (const base of bases) {
+    try {
+      const res = await httpFetch(base + pathAndQuery, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          'User-Agent': UA,
+          ...(key ? { 'x-api-key': key } : {}),
+        },
+        body: JSON.stringify(payload),
+      })
+      if (res.ok) return ((await res.json()) as { data: T }).data
+      lastErr = new Error(`CurseForge 请求失败：HTTP ${res.status}`)
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('CurseForge 请求失败')
+}
+
+/** CurseForge 返回的 HTML 转纯文本，界面不直接注入 HTML */
+export function htmlToText(html: string): string {
+  return (html || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '• ')
+    .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/** CurseForge 项目详情：简介正文、截图与外部链接 */
+export async function cfDetail(projectId: string, type: ResourceType = 'mod'): Promise<ResourceDetail> {
+  const mod = await api<CfMod>(`/mods/${encodeURIComponent(projectId)}`)
+  let body = mod.summary || ''
+  try {
+    body = htmlToText(await api<string>(`/mods/${encodeURIComponent(projectId)}/description`)) || body
+  } catch {
+    // 简介接口不可用时退化为列表摘要
+  }
+  return {
+    hit: mapMod(mod, type),
+    body,
+    gallery: (mod.screenshots || [])
+      .map((s) => ({ url: s.url || s.thumbnailUrl || '', title: s.title }))
+      .filter((g) => g.url),
+    url: mod.links?.websiteUrl,
+  }
+}
+
+/** 单个 CurseForge 文件的更新日志（HTML 转纯文本） */
+export async function cfChangelog(projectId: string, fileId: string): Promise<string> {
+  const text = await api<string>(
+    `/mods/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/changelog`,
+  )
+  return htmlToText(text || '')
+}
+
+/** CurseForge 指纹算法：MurmurHash2（seed=1），计算前剔除空白字符 */
+function murmur2(bytes: Uint8Array): number {
+  const data: number[] = []
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i]
+    if (b !== 9 && b !== 10 && b !== 13 && b !== 32) data.push(b)
+  }
+  const m = 0x5bd1e995
+  let h = (1 ^ data.length) >>> 0
+  let i = 0
+  for (; i + 4 <= data.length; i += 4) {
+    let k = (data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24)) >>> 0
+    k = Math.imul(k, m) >>> 0
+    k ^= k >>> 24
+    k = Math.imul(k, m) >>> 0
+    h = Math.imul(h, m) >>> 0
+    h ^= k
+  }
+  const rest = data.length - i
+  if (rest === 3) h ^= data[i + 2] << 16
+  if (rest >= 2) h ^= data[i + 1] << 8
+  if (rest >= 1) {
+    h ^= data[i]
+    h = Math.imul(h, m) >>> 0
+  }
+  h ^= h >>> 13
+  h = Math.imul(h, m) >>> 0
+  h ^= h >>> 15
+  return h >>> 0
+}
+
+/** 用 Jar 指纹在 CurseForge 反查文件，再挑选同游戏版本 / 加载器下的更新版本 */
+export async function cfCheckModUpdate(filePath: string): Promise<ModUpdate | null> {
+  const fingerprint = murmur2(new Uint8Array(await fs.promises.readFile(filePath)))
+  const matched = await apiPost<{ exactMatches?: Array<{ file?: CfFile }> }>('/fingerprints', {
+    fingerprints: [fingerprint],
+  })
+  const current = matched.exactMatches?.[0]?.file
+  if (!current) return null
+
+  const files = await api<CfFile[]>(`/mods/${current.modId}/files?pageSize=50&index=0`)
+  const currentGames = current.gameVersions || []
+  const currentLoaders = loaderNames(current.gameVersions)
+  const candidates = (files || []).filter(
+    (f) =>
+      f.isAvailable !== false &&
+      f.id !== current.id &&
+      Date.parse(f.fileDate) > Date.parse(current.fileDate) &&
+      !!f.gameVersions?.some((g) => currentGames.includes(g)) &&
+      (!currentLoaders.length || loaderNames(f.gameVersions).some((l) => currentLoaders.includes(l))),
+  )
+  // 当前为正式版时只推荐正式版
+  const pool = current.releaseType === 1 ? candidates.filter((f) => f.releaseType === 1) : candidates
+  if (!pool.length) return null
+  pool.sort((a, b) => Date.parse(b.fileDate) - Date.parse(a.fileDate))
+  const latest = pool[0]
+  const { url, fileName } = await cfResolveDownload(
+    String(current.modId),
+    String(latest.id),
+    latest.downloadUrl || '',
+    latest.fileName,
+  )
+  return {
+    projectId: String(current.modId),
+    versionId: String(latest.id),
+    versionNumber: latest.displayName || latest.fileName,
+    currentVersionNumber: current.displayName || current.fileName,
+    gameVersions: latest.gameVersions || [],
+    loaders: loaderNames(latest.gameVersions),
+    fileName,
+    url,
+    source: 'curseforge',
   }
 }
