@@ -1,0 +1,527 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import AdmZip from 'adm-zip'
+import { ensureDir, resolveGameDir, versionsDir } from './paths'
+import { downloadFile, installFabric, installVersion, type Source } from './download'
+import { installForge, installNeoForge } from './loaders'
+import { detectJava, pickJava, requiredJavaMajor } from './java'
+import { cfFileInfo, cfDownloadHeaders } from './curseforge'
+import { log } from './log'
+import { CancelledError, isCancelled } from './cancel'
+import type { DownloadProgress, ModpackImportResult } from '../../src/shared/types'
+
+interface MrpackFile {
+  path: string
+  hashes?: Record<string, string>
+  env?: { client?: string; server?: string }
+  downloads?: string[]
+  fileSize?: number
+}
+
+interface MrpackIndex {
+  formatVersion: number
+  game: string
+  versionId?: string
+  name?: string
+  files: MrpackFile[]
+  dependencies: Record<string, string>
+}
+
+interface CurseForgeManifest {
+  manifestType?: string
+  name?: string
+  version?: string
+  minecraft?: {
+    version?: string
+    modLoaders?: Array<{ id?: string; primary?: boolean }>
+  }
+  files?: Array<{ projectID: number; fileID: number; required?: boolean }>
+  overrides?: string
+}
+
+function sanitizeName(name: string): string {
+  const cleaned = (name || '整合包')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/[\r\n\t]/g, ' ')
+    .trim()
+    .replace(/[. ]+$/, '')
+  return cleaned.slice(0, 48) || '整合包'
+}
+
+function uniqueVersionId(gameDir: string, base: string): string {
+  let id = base
+  let i = 2
+  while (fs.existsSync(path.join(versionsDir(gameDir), id))) {
+    id = `${base}-${i++}`
+  }
+  return id
+}
+
+/** 安全拼接：阻止整合包内的 ../ 路径穿越 */
+function safeJoin(root: string, rel: string): string | null {
+  const norm = path.normalize(rel).replace(/^([.][.][\\/])+/, '')
+  const full = path.resolve(root, norm)
+  const rootAbs = path.resolve(root)
+  if (full !== rootAbs && !full.startsWith(rootAbs + path.sep)) return null
+  return full
+}
+
+function createVersionEntry(
+  gameDir: string,
+  id: string,
+  inheritsFrom: string,
+  displayName: string,
+  extra: Record<string, unknown>,
+): string {
+  const dir = ensureDir(path.join(versionsDir(gameDir), id))
+  const now = new Date().toISOString()
+  const json = {
+    id,
+    inheritsFrom,
+    type: 'custom',
+    releaseTime: now,
+    time: now,
+    _modpack: displayName,
+  }
+  fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify(json, null, 2), 'utf-8')
+  fs.writeFileSync(
+    path.join(dir, 'modpack.json'),
+    JSON.stringify({ name: displayName, importedAt: Date.now(), base: inheritsFrom, ...extra }, null, 2),
+    'utf-8',
+  )
+  return dir
+}
+
+function writeZipEntry(root: string, entry: AdmZip.IZipEntry, rel: string): boolean {
+  if (!rel || entry.isDirectory) return false
+  if (/(^|\/)__MACOSX\//.test(rel) || /(^|\/)\.DS_Store$/.test(rel)) return false
+  const target = safeJoin(root, rel)
+  if (!target) return false
+  try {
+    ensureDir(path.dirname(target))
+    fs.writeFileSync(target, entry.getData())
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 通用压缩包：如果所有内容都在同一个顶层文件夹内，剥掉这一层 */
+function commonRootPrefix(entries: AdmZip.IZipEntry[]): string {
+  const names = entries
+    .filter((e) => !e.isDirectory)
+    .map((e) => e.entryName.replace(/\\/g, '/'))
+    .filter((n) => n && !n.startsWith('__MACOSX/') && !n.endsWith('.DS_Store'))
+  if (names.length === 0) return ''
+  const roots = new Set(names.map((n) => n.split('/')[0]))
+  const nested = names.every((n) => n.includes('/'))
+  if (roots.size === 1 && nested) return `${[...roots][0]}/`
+  return ''
+}
+
+async function resolveJavaPath(javaPath: string | undefined, mcVersion: string): Promise<string> {
+  if (javaPath && fs.existsSync(javaPath)) return javaPath
+  const list = await detectJava()
+  const picked = pickJava(list, requiredJavaMajor(mcVersion))
+  if (!picked) throw new Error('未检测到可用的 Java，无法运行加载器安装器，请先在设置中指定 Java。')
+  return picked.path
+}
+
+async function downloadPool(
+  destRoot: string,
+  files: MrpackFile[],
+  onProgress: (p: DownloadProgress) => void,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const failures: string[] = []
+  const queue = files.filter((f) => f.env?.client !== 'unsupported')
+  const total = queue.length
+  let done = 0
+  onProgress({ stage: 'modpack', message: `下载整合包文件（共 ${total} 个）…`, current: 0, total })
+
+  const worker = async () => {
+    while (queue.length > 0) {
+      const file = queue.shift()
+      if (!file) continue
+      const target = safeJoin(destRoot, file.path)
+      const url = file.downloads?.[0]
+      if (target && url) {
+        if (!fs.existsSync(target)) {
+          try {
+            await downloadFile(url, target, 2, 180000, undefined, undefined, signal)
+          } catch (err) {
+            if (isCancelled(err)) throw new CancelledError()
+            failures.push(file.path)
+            log('warn', `整合包文件下载失败：${file.path} (${(err as Error).message})`)
+          }
+        }
+      } else if (!target) {
+        failures.push(file.path)
+      }
+      done++
+      onProgress({
+        stage: 'modpack',
+        message: `下载整合包文件 ${done} / ${total}`,
+        current: done,
+        total,
+        file: path.basename(file.path),
+      })
+    }
+  }
+  await Promise.all(new Array(Math.min(6, Math.max(1, total))).fill(0).map(worker))
+  return failures
+}
+
+export interface ImportModpackOptions {
+  filePath: string
+  gameDir?: string
+  /** 通用 zip 整合包继承的版本（用户当前选中的版本） */
+  fallbackVersionId?: string
+  javaPath?: string
+  source: Source
+  onProgress: (p: DownloadProgress) => void
+  /** 取消令牌 */
+  signal?: AbortSignal
+}
+
+/** 导入整合包：支持 Modrinth 的 .mrpack 与常见目录结构的 .zip */
+export async function importModpack(opts: ImportModpackOptions): Promise<ModpackImportResult> {
+  if (!fs.existsSync(opts.filePath)) {
+    return { ok: false, message: '整合包文件不存在' }
+  }
+  const gameDir = resolveGameDir(opts.gameDir)
+  ensureDir(gameDir)
+
+  let zip: AdmZip
+  try {
+    zip = new AdmZip(opts.filePath)
+  } catch (err) {
+    return { ok: false, message: `无法读取压缩包：${(err as Error).message}` }
+  }
+
+  const entries = zip.getEntries()
+  const indexEntry = entries.find((e) => /(^|\/)modrinth\.index\.json$/i.test(e.entryName))
+  if (indexEntry) {
+    return importMrpack(zip, indexEntry, gameDir, opts)
+  }
+
+  // CurseForge 整合包：压缩包根目录带 manifest.json（manifestType: minecraftModpack）
+  const manifestEntry = entries.find((e) => /(^|\/)manifest\.json$/i.test(e.entryName))
+  if (manifestEntry) {
+    try {
+      const manifest = JSON.parse(manifestEntry.getData().toString('utf-8')) as CurseForgeManifest
+      if (manifest?.manifestType === 'minecraftModpack') {
+        return importCurseForgeZip(zip, manifestEntry, manifest, gameDir, opts)
+      }
+    } catch {
+      /* 不是合法的 CurseForge 描述文件，按普通压缩包处理 */
+    }
+  }
+  return importGenericZip(zip, gameDir, opts)
+}
+
+function parseLoaderId(id?: string): { type: string; version: string } {
+  const m = (id || '').match(/^(forge|neoforge|fabric|quilt)-(.+)$/i)
+  if (!m) return { type: 'vanilla', version: '' }
+  const type = m[1].toLowerCase()
+  return { type, version: m[2] }
+}
+
+async function importCurseForgeZip(
+  zip: AdmZip,
+  manifestEntry: AdmZip.IZipEntry,
+  manifest: CurseForgeManifest,
+  gameDir: string,
+  opts: ImportModpackOptions,
+): Promise<ModpackImportResult> {
+  const mcVersion = manifest.minecraft?.version
+  if (!mcVersion) return { ok: false, message: 'CurseForge 整合包未声明 Minecraft 版本' }
+
+  const displayName = sanitizeName(
+    manifest.name || path.basename(opts.filePath, path.extname(opts.filePath)),
+  )
+  opts.onProgress({ stage: 'modpack', message: `准备导入 CurseForge 整合包「${displayName}」…`, current: 0, total: 0 })
+
+  const loaderEntry =
+    manifest.minecraft?.modLoaders?.find((l) => l.primary) || manifest.minecraft?.modLoaders?.[0]
+  const loader = parseLoaderId(loaderEntry?.id)
+  if (loader.type === 'quilt') {
+    return { ok: false, message: '暂不支持 Quilt 整合包，请使用 Fabric / Forge / NeoForge 整合包' }
+  }
+
+  // ---- 1. 安装原版与加载器 ----
+  let baseVersion = mcVersion
+  try {
+    if (loader.type === 'fabric') {
+      baseVersion = await installFabric(
+        gameDir,
+        mcVersion,
+        loader.version,
+        opts.source,
+        opts.onProgress,
+        undefined,
+        opts.signal,
+      )
+    } else if (loader.type === 'neoforge') {
+      const javaPath = await resolveJavaPath(opts.javaPath, mcVersion)
+      baseVersion = await installNeoForge({
+        mc: mcVersion,
+        version: loader.version,
+        gameDir,
+        javaPath,
+        source: opts.source,
+        onProgress: opts.onProgress,
+        signal: opts.signal,
+      })
+    } else if (loader.type === 'forge') {
+      const javaPath = await resolveJavaPath(opts.javaPath, mcVersion)
+      baseVersion = await installForge({
+        mc: mcVersion,
+        version: loader.version,
+        gameDir,
+        javaPath,
+        source: opts.source,
+        onProgress: opts.onProgress,
+        signal: opts.signal,
+      })
+    } else {
+      await installVersion({
+        versionId: mcVersion,
+        gameDir,
+        source: opts.source,
+        onProgress: opts.onProgress,
+        signal: opts.signal,
+      })
+    }
+  } catch (err) {
+    if (err instanceof CancelledError) throw err
+    log('error', `CurseForge 整合包加载器安装失败：${(err as Error).message}`)
+    return { ok: false, message: `安装整合包加载器失败：${(err as Error).message}` }
+  }
+
+  // ---- 2. 创建独立版本目录 ----
+  const id = uniqueVersionId(gameDir, displayName)
+  const versionDir = createVersionEntry(gameDir, id, baseVersion, displayName, {
+    source: 'curseforge',
+    mcVersion,
+    loader: loader.type,
+  })
+
+  // ---- 3. 通过 CurseForge API 下载 manifest 中列出的文件 ----
+  const files = manifest.files || []
+  const modsDir = ensureDir(path.join(versionDir, 'mods'))
+  const failures: string[] = []
+  let done = 0
+  opts.onProgress({
+    stage: 'modpack',
+    message: `下载整合包文件（共 ${files.length} 个）…`,
+    current: 0,
+    total: files.length,
+  })
+
+  const queue = files.slice()
+  const worker = async () => {
+    while (queue.length > 0) {
+      const item = queue.shift()
+      if (!item) continue
+      try {
+        const { url, fileName } = await cfFileInfo(item.projectID, item.fileID)
+        const dest = path.join(modsDir, fileName.replace(/[\\/:*?"<>|]/g, '_'))
+        if (!fs.existsSync(dest)) {
+          await downloadFile(url, dest, 2, 300000, cfDownloadHeaders(), undefined, opts.signal)
+        }
+      } catch (err) {
+        if (isCancelled(err)) throw new CancelledError()
+        failures.push(`${item.projectID}/${item.fileID}`)
+        log('warn', `CurseForge 整合包文件下载失败：${item.projectID}/${item.fileID} (${(err as Error).message})`)
+      }
+      done++
+      opts.onProgress({
+        stage: 'modpack',
+        message: `下载整合包文件 ${done} / ${files.length}`,
+        current: done,
+        total: files.length,
+      })
+    }
+  }
+  await Promise.all(new Array(Math.min(5, Math.max(1, files.length))).fill(0).map(worker))
+
+  // ---- 4. 解压 overrides ----
+  const overridePrefix = `${(manifest.overrides || 'overrides').replace(/^\.?\//, '').replace(/\/?$/, '/')}`
+  let extracted = 0
+  for (const entry of zip.getEntries()) {
+    const name = entry.entryName.replace(/\\/g, '/')
+    if (name === manifestEntry.entryName) continue
+    if (!name.startsWith(overridePrefix)) continue
+    if (writeZipEntry(versionDir, entry, name.slice(overridePrefix.length))) extracted++
+  }
+
+  opts.onProgress({ stage: 'finish', message: '整合包导入完成', current: 1, total: 1 })
+  const failedNote = failures.length ? `，${failures.length} 个文件下载失败（可稍后重试）` : ''
+  return {
+    ok: true,
+    versionId: id,
+    name: displayName,
+    loader: loader.type,
+    mcVersion,
+    message: `CurseForge 整合包「${displayName}」导入完成，共 ${files.length} 个文件${failedNote}，覆盖文件 ${extracted} 个`,
+  }
+}
+
+async function importMrpack(
+  zip: AdmZip,
+  indexEntry: AdmZip.IZipEntry,
+  gameDir: string,
+  opts: ImportModpackOptions,
+): Promise<ModpackImportResult> {
+  let index: MrpackIndex
+  try {
+    index = JSON.parse(indexEntry.getData().toString('utf-8')) as MrpackIndex
+  } catch {
+    return { ok: false, message: '整合包描述文件（modrinth.index.json）解析失败' }
+  }
+
+  const deps = index.dependencies || {}
+  const mcVersion = deps.minecraft
+  if (!mcVersion) return { ok: false, message: '整合包未声明 Minecraft 版本' }
+
+  const displayName = sanitizeName(index.name || path.basename(opts.filePath, path.extname(opts.filePath)))
+  opts.onProgress({ stage: 'modpack', message: `准备导入整合包「${displayName}」…`, current: 0, total: 0 })
+
+  // ---- 1. 安装原版与加载器 ----
+  let baseVersion = mcVersion
+  try {
+    if (deps['fabric-loader']) {
+      baseVersion = await installFabric(
+        gameDir,
+        mcVersion,
+        deps['fabric-loader'],
+        opts.source,
+        opts.onProgress,
+        undefined,
+        opts.signal,
+      )
+    } else if (deps.neoforge) {
+      const javaPath = await resolveJavaPath(opts.javaPath, mcVersion)
+      baseVersion = await installNeoForge({
+        mc: mcVersion,
+        version: deps.neoforge,
+        gameDir,
+        javaPath,
+        source: opts.source,
+        onProgress: opts.onProgress,
+        signal: opts.signal,
+      })
+    } else if (deps.forge) {
+      const javaPath = await resolveJavaPath(opts.javaPath, mcVersion)
+      baseVersion = await installForge({
+        mc: mcVersion,
+        version: deps.forge,
+        gameDir,
+        javaPath,
+        source: opts.source,
+        onProgress: opts.onProgress,
+        signal: opts.signal,
+      })
+    } else if (deps.quilt) {
+      return { ok: false, message: '暂不支持 Quilt 整合包，请使用 Fabric / Forge / NeoForge 整合包' }
+    } else {
+      await installVersion({
+        versionId: mcVersion,
+        gameDir,
+        source: opts.source,
+        onProgress: opts.onProgress,
+        signal: opts.signal,
+      })
+    }
+  } catch (err) {
+    if (err instanceof CancelledError) throw err
+    log('error', `整合包加载器安装失败：${(err as Error).message}`)
+    return { ok: false, message: `安装整合包加载器失败：${(err as Error).message}` }
+  }
+
+  // ---- 2. 创建整合包版本（继承加载器版本，自动隔离） ----
+  const id = uniqueVersionId(gameDir, displayName)
+  const versionDir = createVersionEntry(gameDir, id, baseVersion, displayName, {
+    source: 'modrinth',
+    mcVersion,
+    loader: deps.neoforge ? 'neoforge' : deps.forge ? 'forge' : deps['fabric-loader'] ? 'fabric' : 'vanilla',
+  })
+
+  // ---- 3. 下载整合包文件 ----
+  const failures = await downloadPool(versionDir, index.files || [], opts.onProgress, opts.signal)
+
+  // ---- 4. 解压 overrides ----
+  const basePrefix = indexEntry.entryName.replace(/modrinth\.index\.json$/i, '')
+  const overridesPrefixes = [
+    `${basePrefix}overrides/`,
+    `${basePrefix}client-overrides/`,
+  ]
+  let extracted = 0
+  for (const entry of zip.getEntries()) {
+    const name = entry.entryName.replace(/\\/g, '/')
+    const prefix = overridesPrefixes.find((p) => name.startsWith(p))
+    if (!prefix) continue
+    if (writeZipEntry(versionDir, entry, name.slice(prefix.length))) extracted++
+  }
+
+  opts.onProgress({ stage: 'finish', message: '整合包导入完成', current: 1, total: 1 })
+  const failedNote = failures.length ? `，${failures.length} 个文件下载失败（可稍后重试）` : ''
+  return {
+    ok: true,
+    versionId: id,
+    name: displayName,
+    loader: deps.neoforge ? 'neoforge' : deps.forge ? 'forge' : deps['fabric-loader'] ? 'fabric' : 'vanilla',
+    mcVersion,
+    message: `整合包「${displayName}」导入完成，共 ${(index.files || []).length} 个文件${failedNote}，覆盖文件 ${extracted} 个`,
+  }
+}
+
+async function importGenericZip(
+  zip: AdmZip,
+  gameDir: string,
+  opts: ImportModpackOptions,
+): Promise<ModpackImportResult> {
+  if (!opts.fallbackVersionId) {
+    return {
+      ok: false,
+      message: '该压缩包不是 Modrinth 整合包，请先在版本管理中安装并选择一个基础版本，再导入。',
+    }
+  }
+  const base = opts.fallbackVersionId
+  const displayName = sanitizeName(
+    path.basename(opts.filePath, path.extname(opts.filePath)),
+  )
+  opts.onProgress({ stage: 'modpack', message: `正在解压「${displayName}」…`, current: 0, total: 0 })
+
+  const entries = zip.getEntries()
+  const prefix = commonRootPrefix(entries)
+  const id = uniqueVersionId(gameDir, displayName)
+  const versionDir = createVersionEntry(gameDir, id, base, displayName, {
+    source: 'zip',
+    fallback: base,
+  })
+
+  let count = 0
+  for (const entry of entries) {
+    let name = entry.entryName.replace(/\\/g, '/')
+    if (!name || entry.isDirectory) continue
+    if (prefix && name.startsWith(prefix)) name = name.slice(prefix.length)
+    // 兼容 CurseForge 的 overrides/ 与 HMCL 导出的 minecraft/ 结构
+    name = name.replace(/^(overrides|client-overrides|minecraft)\//i, '')
+    if (writeZipEntry(versionDir, entry, name)) count++
+  }
+
+  if (count === 0) {
+    return { ok: false, message: '压缩包内没有可导入的文件' }
+  }
+
+  opts.onProgress({ stage: 'finish', message: '整合包导入完成', current: 1, total: 1 })
+  return {
+    ok: true,
+    versionId: id,
+    name: displayName,
+    mcVersion: undefined,
+    message: `整合包「${displayName}」已导入，共解压 ${count} 个文件（基于 ${base}）`,
+  }
+}

@@ -1,7 +1,7 @@
 {
   "name": "hyperzo-launcher",
   "productName": "HyperZoLauncher",
-  "version": "1.2.0",
+  "version": "1.5.0",
   "description": "HyperZoLauncher",
   "main": "dist-electron/main.js",
   "author": "HyperZo",
