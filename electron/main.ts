@@ -54,7 +54,19 @@ import {
   restoreInstanceBackup,
 } from './core/instanceBackups'
 import { checkHealth, repairHealth } from './core/health'
-import { applyPortableUpdate, checkLauncherUpdate, downloadUpdate } from './core/update'
+import {
+  checkLauncherUpdate,
+  downloadUpdate,
+  applyPendingUpdate,
+  rollbackToPrevious,
+  getUpdateStatus,
+  initUpdateState,
+  installPendingUpdateOnQuit,
+  readPendingUpdate,
+  readUpdateLog,
+  stagePendingUpdate,
+  updateDir,
+} from './core/update'
 import type { Account, FavoriteUpdate, ResourceSource, ResourceType } from '../src/shared/types'
 import {
   scanMods,
@@ -99,6 +111,10 @@ let manualKill = false
 /** 最近一次启动的版本与退出码，供崩溃诊断使用 */
 let lastLaunchVersion = ''
 let lastExitCode: number | null = null
+/** 后台预下载启动器更新的互斥标记，避免重复入队 */
+let autoDownloadRunning = false
+/** 定时检查启动器更新的计时器 */
+let updateCheckTimer: ReturnType<typeof setInterval> | null = null
 
 // 捕获主进程异常，写入日志并尽量保持启动器运行，避免点击登录时直接退出
 process.on('uncaughtException', (err) => {
@@ -294,24 +310,107 @@ async function downloadJavaTask(major: number, signal: AbortSignal): Promise<Dow
   }
 }
 
-/** 启动器更新下载任务：IPC 与重启后续传共用 */
-async function installLauncherUpdateTask(
-  assetUrl: string,
-  assetName: string | undefined,
+interface StageUpdateArgs {
+  assetUrl: string
+  assetName?: string
+  sha256?: string
+  version?: string
+  notes?: string
+}
+
+/** 启动器更新下载任务：只下载并校验，真正替换在退出或用户点击安装时进行 */
+async function stageLauncherUpdateTask(
+  args: StageUpdateArgs,
   signal: AbortSignal,
 ): Promise<DownloadTaskResult> {
   try {
-    const dest = await downloadUpdate(assetUrl, assetName, sendProgress, signal)
-    applyPortableUpdate(dest)
-    // 先让界面收到「正在重启」的提示，再退出以完成替换
-    setTimeout(() => app.quit(), 800)
-    return { ok: true, message: '更新已下载，启动器即将重启完成安装' }
+    const dl = await downloadUpdate(args.assetUrl, args.assetName, sendProgress, signal, args.sha256)
+    stagePendingUpdate({
+      version: args.version || '',
+      file: dl.path,
+      size: dl.size,
+      downloadedAt: Date.now(),
+      sha256: dl.sha256,
+      notes: args.notes,
+    })
+    const label = args.version ? `新版本 ${args.version}` : '更新包'
+    return { ok: true, message: `${label}已下载，退出启动器时自动安装`, path: dl.path }
   } catch (err) {
     const cancelled = cancelResult(err)
     if (cancelled) return cancelled
-    log('error', `启动器更新失败：${(err as Error).message}`)
-    return { ok: false, message: `更新失败：${(err as Error).message}` }
+    log('error', `启动器更新下载失败：${(err as Error).message}`)
+    return {
+      ok: false,
+      message: `更新下载失败：${(err as Error).message}（可手动下载到 ${updateDir()}）`,
+    }
   }
+}
+
+/** 静默检查更新：通知界面，并在开启时后台预下载 */
+async function silentLauncherUpdateCheck(): Promise<void> {
+  const cfg = loadConfig()
+  try {
+    const res = await checkLauncherUpdate()
+    const update = res.update
+    if (!res.ok || !update) return
+    const skipped = update.skipped || cfg.skippedLauncherVersion === update.version
+    if (!skipped && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('launcher:updateAvailable', update)
+    }
+    if (!cfg.autoDownloadUpdates || skipped || !update.assetUrl || autoDownloadRunning) return
+    const staged = readPendingUpdate()
+    if (staged?.version === update.version) return
+    autoDownloadRunning = true
+    try {
+      const result = await runDownloadTask(
+        'launcher-update',
+        `更新启动器 ${update.version}`,
+        (signal) =>
+          stageLauncherUpdateTask(
+            {
+              assetUrl: update.assetUrl!,
+              assetName: update.assetName,
+              sha256: update.sha256,
+              version: update.version,
+              notes: update.notes,
+            },
+            signal,
+          ),
+        {
+          kind: 'launcher-update',
+          args: {
+            assetUrl: update.assetUrl,
+            assetName: update.assetName,
+            sha256: update.sha256,
+            version: update.version,
+            notes: update.notes,
+          },
+        },
+      )
+      if (result.ok && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('launcher:updateReady', {
+          version: update.version,
+          message: result.message,
+        })
+      }
+    } finally {
+      autoDownloadRunning = false
+    }
+  } catch {
+    /* 离线或仓库未发布时忽略 */
+  }
+}
+
+/** 按配置的间隔定时检查更新；0 表示只在启动时检查 */
+function scheduleUpdateChecks(): void {
+  if (updateCheckTimer) {
+    clearInterval(updateCheckTimer)
+    updateCheckTimer = null
+  }
+  const hours = Number(loadConfig().updateCheckInterval) || 0
+  if (!hours) return
+  updateCheckTimer = setInterval(() => void silentLauncherUpdateCheck(), Math.max(1, hours) * 3600_000)
+  ;(updateCheckTimer as unknown as { unref?: () => void }).unref?.()
 }
 
 // 重启后可通过任务记录重放未完成的下载；版本安装与整合包导入另行重新发起
@@ -327,9 +426,14 @@ setDownloadTaskRestorer(async (task, signal) => {
     case 'java':
       return downloadJavaTask(args.major as number, signal)
     case 'launcher-update':
-      return installLauncherUpdateTask(
-        args.assetUrl as string,
-        args.assetName as string | undefined,
+      return stageLauncherUpdateTask(
+        {
+          assetUrl: args.assetUrl as string,
+          assetName: args.assetName as string | undefined,
+          sha256: args.sha256 as string | undefined,
+          version: args.version as string | undefined,
+          notes: args.notes as string | undefined,
+        },
         signal,
       )
     default:
@@ -560,6 +664,8 @@ function registerIpc() {
     const next = saveConfig(patch)
     // 代理设置变化后立即应用到 Chromium 网络栈
     if ('proxyMode' in patch || 'proxyUrl' in patch) void applyProxy(next)
+    // 更新检查频率变化后重新计时
+    if ('updateCheckInterval' in patch) scheduleUpdateChecks()
     return next
   })
 
@@ -1389,21 +1495,46 @@ function registerIpc() {
   ipcMain.handle('download:cancelAll', () => cancelAllDownloadTasks())
   ipcMain.handle('download:clearFinished', () => clearFinishedDownloadTasks())
 
-  /** 检查启动器更新（GitHub Releases） */
+  /** 检查启动器更新（GitHub Releases，支持稳定 / 测试通道） */
   ipcMain.handle('launcher:checkUpdate', async () => {
     const res = await checkLauncherUpdate()
     if (res.update) log('info', `启动器可更新至 ${res.update.version}`)
     return res
   })
 
-  /** 下载并安装启动器更新：便携版由脚本在退出后替换 exe 并重启 */
-  ipcMain.handle('launcher:installUpdate', async (_e, assetUrl: string, assetName?: string) => {
+  /** 下载更新包：进入下载队列，校验 SHA256 后等待退出时安装 */
+  ipcMain.handle('launcher:downloadUpdate', async (_e, args: StageUpdateArgs) => {
     return runDownloadTask(
       'launcher-update',
-      `更新启动器 ${assetName || ''}`.trim(),
-      (signal) => installLauncherUpdateTask(assetUrl, assetName, signal),
-      { kind: 'launcher-update', args: { assetUrl, assetName } },
+      `更新启动器 ${args.version || ''}`.trim(),
+      (signal) => stageLauncherUpdateTask(args, signal),
+      { kind: 'launcher-update', args: { ...args } },
     )
+  })
+
+  /** 立即安装已下载的更新并重启 */
+  ipcMain.handle('launcher:applyUpdate', () => applyPendingUpdate({ relaunch: true }))
+
+  /** 回滚到上一版本并重启 */
+  ipcMain.handle('launcher:rollbackUpdate', () => rollbackToPrevious())
+
+  /** 更新状态：当前版本、待安装更新与可回滚版本 */
+  ipcMain.handle('launcher:updateStatus', () => getUpdateStatus())
+
+  /** 更新过程日志，供日志页做更新诊断 */
+  ipcMain.handle('launcher:updateLog', () => readUpdateLog())
+
+  /** 打开更新目录，便于查看更新包与手动替换 */
+  ipcMain.handle('launcher:openUpdateDir', async () => {
+    const err = await shell.openPath(updateDir())
+    if (err) log('warn', `打开更新目录失败：${err}`)
+  })
+
+  /** 跳过某个版本，不再主动提示 */
+  ipcMain.handle('launcher:skipVersion', (_e, version: string) => {
+    const next = saveConfig({ skippedLauncherVersion: String(version || '') })
+    log('info', next.skippedLauncherVersion ? `已跳过启动器版本 ${next.skippedLauncherVersion}` : '已取消跳过版本')
+    return next.skippedLauncherVersion
   })
 
   ipcMain.handle('appearance:pickBackground', async () => {
@@ -1811,17 +1942,11 @@ if (!gotLock) {
     createWindow()
     log('info', 'PlainCraft 启动器已就绪')
 
-    // 启动后静默检查启动器更新，发现新版本时通知界面
-    setTimeout(async () => {
-      try {
-        const res = await checkLauncherUpdate()
-        if (res.ok && res.update && mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('launcher:updateAvailable', res.update)
-        }
-      } catch {
-        /* 离线或仓库未发布时忽略 */
-      }
-    }, 4000)
+    // 清理上次更新遗留文件，并按配置的间隔定时检查更新
+    initUpdateState()
+    scheduleUpdateChecks()
+    // 启动后静默检查启动器更新，发现新版本时通知界面并按需后台预下载
+    setTimeout(() => void silentLauncherUpdateCheck(), 4000)
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()
@@ -1837,5 +1962,12 @@ if (!gotLock) {
     stopWindowWatch = null
     stopSkinServer()
     void stopAllSakura()
+    if (updateCheckTimer) {
+      clearInterval(updateCheckTimer)
+      updateCheckTimer = null
+    }
+    // 已下载的更新在退出时直接替换文件，下次启动即为新版本
+    const applied = installPendingUpdateOnQuit()
+    if (applied.message) log(applied.ok ? 'info' : 'warn', `退出时安装更新：${applied.message}`)
   })
 }

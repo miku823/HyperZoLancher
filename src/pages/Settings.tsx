@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Icon } from '../components/icons'
 import { useStore } from '../store/useStore'
 import { LOADER_LABEL, TYPE_LABEL } from '../utils/format'
-import type { LauncherUpdate, ModUpdatePolicy } from '../shared/types'
+import type { LauncherUpdate, LauncherUpdateStatus, ModUpdatePolicy } from '../shared/types'
+import { LAUNCHER_UPDATE_REPO } from '../shared/defaults'
 
 const COLORS = ['#0a84ff', '#0078d4', '#7c4dff', '#00a86b', '#ff6b35', '#e91e63', '#0fb5ba', '#5c6bc0']
 
@@ -157,6 +158,8 @@ export function Settings() {
   const [updateInstalling, setUpdateInstalling] = useState(false)
   const [updateMessage, setUpdateMessage] = useState('')
   const [updateInfo, setUpdateInfo] = useState<LauncherUpdate | null>(null)
+  const [updateStatus, setUpdateStatus] = useState<LauncherUpdateStatus | null>(null)
+  const [mirrorDraft, setMirrorDraft] = useState(config.updateMirror)
 
   /** 当前所选版本要求的 Java 大版本 */
   const requiredJava = versions.find((v) => v.id === config.selectedVersion)?.javaVersion || 17
@@ -167,6 +170,15 @@ export function Settings() {
   useEffect(() => setWidthDraft(String(config.gameWidth)), [config.gameWidth])
   useEffect(() => setHeightDraft(String(config.gameHeight)), [config.gameHeight])
   useEffect(() => setCfKeyDraft(config.curseforgeApiKey), [config.curseforgeApiKey])
+  useEffect(() => setMirrorDraft(config.updateMirror), [config.updateMirror])
+
+  // 进入设置页时读取已下载的更新与可回滚版本
+  useEffect(() => {
+    void window.api.launcher
+      .updateStatus()
+      .then(setUpdateStatus)
+      .catch(() => setUpdateStatus(null))
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -336,7 +348,15 @@ export function Settings() {
     }
   }
 
-  /** 检查启动器更新 */
+  /** 刷新更新状态：待安装版本与可回滚版本 */
+  async function refreshUpdateStatus() {
+    try {
+      setUpdateStatus(await window.api.launcher.updateStatus())
+    } catch {
+      setUpdateStatus(null)
+    }
+  }
+
   async function checkUpdate() {
     setUpdateChecking(true)
     setUpdateMessage('')
@@ -352,43 +372,102 @@ export function Settings() {
       toast(msg, 'error')
     } finally {
       setUpdateChecking(false)
+      void refreshUpdateStatus()
     }
   }
 
-  /** 下载并安装启动器更新 */
-  async function installUpdate() {
+  /** 下载更新包：只下载并校验，退出启动器时自动安装 */
+  async function downloadUpdate() {
     if (!updateInfo) return
     if (!updateInfo.assetUrl) {
       toast('该版本没有可自动安装的安装包，已打开发布页，请手动下载', 'info')
       window.api.system.openExternal(updateInfo.htmlUrl)
       return
     }
-    if (
-      !window.confirm(
-        `将下载并安装 HyperZoLauncher ${updateInfo.version}，安装完成后启动器会自动重启。\n是否继续？`,
-      )
-    ) {
-      return
-    }
     setUpdateInstalling(true)
     setProgress({ stage: 'update', message: '准备下载启动器更新…', current: 0, total: 0 })
     try {
-      const res = await window.api.launcher.installUpdate(updateInfo.assetUrl, updateInfo.assetName)
+      const res = await window.api.launcher.downloadUpdate({
+        assetUrl: updateInfo.assetUrl,
+        assetName: updateInfo.assetName,
+        sha256: updateInfo.sha256,
+        version: updateInfo.version,
+        notes: updateInfo.notes,
+      })
       if (res.ok) {
         setProgress({ stage: 'update', message: res.message, current: 1, total: 1 })
+        setUpdateMessage(res.message)
         toast(res.message, 'success')
       } else if (res.message.includes('取消')) {
         toast('已取消更新', 'info')
         setProgress({ stage: 'cancelled', message: '已取消更新', current: 1, total: 1 })
       } else {
         toast(res.message, 'error')
+        setUpdateMessage(res.message)
         setProgress(null)
       }
     } catch (err) {
-      toast(`更新失败：${(err as Error).message}`, 'error')
+      toast(`更新下载失败：${(err as Error).message}`, 'error')
       setProgress(null)
     } finally {
       setUpdateInstalling(false)
+      void refreshUpdateStatus()
+    }
+  }
+
+  /** 立即用已下载的更新替换当前版本并重启 */
+  async function applyUpdateNow() {
+    const pending = updateStatus?.pending
+    if (!pending) return
+    if (!window.confirm(`将用 ${pending.version || '已下载的新版本'} 替换当前启动器并重启，是否继续？`)) return
+    setUpdateInstalling(true)
+    try {
+      const res = await window.api.launcher.applyUpdate()
+      toast(res.message, res.ok ? 'success' : 'error')
+      await refreshUpdateStatus()
+    } catch (err) {
+      toast(`安装失败：${(err as Error).message}`, 'error')
+    } finally {
+      setUpdateInstalling(false)
+    }
+  }
+
+  /** 回滚到上次更新前的版本 */
+  async function rollbackUpdate() {
+    if (!updateStatus?.backup) return
+    if (!window.confirm(`回滚到 ${updateStatus.backup.version} 并重启启动器？`)) return
+    setUpdateInstalling(true)
+    try {
+      const res = await window.api.launcher.rollbackUpdate()
+      toast(res.message, res.ok ? 'success' : 'error')
+      await refreshUpdateStatus()
+    } catch (err) {
+      toast(`回滚失败：${(err as Error).message}`, 'error')
+    } finally {
+      setUpdateInstalling(false)
+    }
+  }
+
+  /** 跳过当前提示的版本，不再主动提醒 */
+  async function skipUpdateVersion() {
+    if (!updateInfo) return
+    try {
+      await window.api.launcher.skipVersion(updateInfo.version)
+      setUpdateInfo({ ...updateInfo, skipped: true })
+      toast(`已跳过 ${updateInfo.version}，之后可在同一位置取消`, 'info')
+      await refreshUpdateStatus()
+    } catch (err) {
+      toast(`跳过版本失败：${(err as Error).message}`, 'error')
+    }
+  }
+
+  async function unskipUpdateVersion() {
+    try {
+      await window.api.launcher.skipVersion('')
+      if (updateInfo) setUpdateInfo({ ...updateInfo, skipped: false })
+      toast('已取消跳过，后续检查会重新提示', 'success')
+    } catch (err) {
+      toast(`取消跳过失败：${(err as Error).message}`, 'error')
     }
   }
 
@@ -694,6 +773,60 @@ export function Settings() {
               申请 CurseForge API Key
             </button>
           </Section>
+
+          <Section title="模组" icon="puzzle">
+            <Field label="进入模组页时自动检测更新">
+              <Switch
+                on={config.autoCheckModUpdates}
+                onChange={(v) => saveConfig({ autoCheckModUpdates: v })}
+              />
+            </Field>
+            <div className="field-desc">
+              开启后，进入「模组管理」会自动联网检测可更新的模组；同一实例 10 分钟内且 Mod
+              文件未变化时直接复用上次结果，点击「检测更新」可强制刷新。关闭后只能手动检测。
+            </div>
+          </Section>
+
+          <Section title="Mod 更新策略" icon="shield" hint={policies.length ? `${policies.length} 条` : ''}>
+            <div className="field-desc">
+              被「忽略此版本」或「锁定」的模组不会出现在模组页的可更新列表中。这里可以集中查看记录并解除。
+            </div>
+            {policies.length === 0 ? (
+              <div className="field-desc">当前没有生效的更新策略，全部模组都会参与更新检测。</div>
+            ) : (
+              <div style={{ display: 'grid', gap: 6, width: '100%' }}>
+                {policies.map((policy) => (
+                  <div key={policy.key} className="row" style={{ gap: 8 }}>
+                    <span className={`tag${policy.mode === 'lock' ? ' primary' : ''}`}>
+                      {policy.mode === 'lock' ? '锁定' : '忽略'}
+                    </span>
+                    <span
+                      className="grow"
+                      title={policy.fileName}
+                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                    >
+                      {policy.fileName}
+                    </span>
+                    {policy.versionNumber && (
+                      <span className="muted" style={{ fontSize: 11 }}>
+                        {policy.versionNumber}
+                      </span>
+                    )}
+                    <button className="btn sm" onClick={() => void clearPolicy(policy.key)}>
+                      解除
+                    </button>
+                  </div>
+                ))}
+                <button
+                  className="btn sm danger"
+                  style={{ alignSelf: 'flex-start' }}
+                  onClick={() => void clearAllPolicies()}
+                >
+                  全部解除
+                </button>
+              </div>
+            )}
+          </Section>
         </div>
 
         <div className="settings-stack">
@@ -889,64 +1022,39 @@ export function Settings() {
             </Field>
           </Section>
 
-          <Section title="模组" icon="puzzle">
-            <Field label="进入模组页时自动检测更新">
-              <Switch
-                on={config.autoCheckModUpdates}
-                onChange={(v) => saveConfig({ autoCheckModUpdates: v })}
-              />
-            </Field>
-            <div className="field-desc">
-              开启后，进入「模组管理」会自动联网检测可更新的模组；同一实例 10 分钟内且 Mod
-              文件未变化时直接复用上次结果，点击「检测更新」可强制刷新。关闭后只能手动检测。
-            </div>
-          </Section>
-
-          <Section title="Mod 更新策略" icon="shield" hint={policies.length ? `${policies.length} 条` : ''}>
-            <div className="field-desc">
-              被「忽略此版本」或「锁定」的模组不会出现在模组页的可更新列表中。这里可以集中查看记录并解除。
-            </div>
-            {policies.length === 0 ? (
-              <div className="field-desc">当前没有生效的更新策略，全部模组都会参与更新检测。</div>
-            ) : (
-              <div style={{ display: 'grid', gap: 6, width: '100%' }}>
-                {policies.map((policy) => (
-                  <div key={policy.key} className="row" style={{ gap: 8 }}>
-                    <span className={`tag${policy.mode === 'lock' ? ' primary' : ''}`}>
-                      {policy.mode === 'lock' ? '锁定' : '忽略'}
-                    </span>
-                    <span
-                      className="grow"
-                      title={policy.fileName}
-                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                    >
-                      {policy.fileName}
-                    </span>
-                    {policy.versionNumber && (
-                      <span className="muted" style={{ fontSize: 11 }}>
-                        {policy.versionNumber}
-                      </span>
-                    )}
-                    <button className="btn sm" onClick={() => void clearPolicy(policy.key)}>
-                      解除
-                    </button>
-                  </div>
-                ))}
-                <button
-                  className="btn sm danger"
-                  style={{ alignSelf: 'flex-start' }}
-                  onClick={() => void clearAllPolicies()}
-                >
-                  全部解除
-                </button>
-              </div>
-            )}
-          </Section>
-
           <Section title="启动器信息与更新" icon="refresh">
             <div className="field-desc">
-              通过内置 GitHub Releases 源检查新版本；便携版可一键下载并自动替换重启。
+              通过内置 GitHub Releases 源检查新版本；更新包校验 SHA256 后直接替换当前程序，不再调用后台脚本，桌面快捷方式保持不变。
             </div>
+            <Field label="更新通道">
+              <select
+                className="input"
+                value={config.updateChannel}
+                onChange={(e) => saveConfig({ updateChannel: e.target.value as 'stable' | 'beta' })}
+              >
+                <option value="stable">稳定版（只接收正式发布）</option>
+                <option value="beta">测试版（包含预发布）</option>
+              </select>
+            </Field>
+            <Field label="检查频率">
+              <select
+                className="input"
+                value={config.updateCheckInterval}
+                onChange={(e) => saveConfig({ updateCheckInterval: Number(e.target.value) })}
+              >
+                <option value={0}>仅启动时检查</option>
+                <option value={12}>每 12 小时</option>
+                <option value={24}>每天</option>
+                <option value={72}>每 3 天</option>
+              </select>
+            </Field>
+            <Field label="后台预下载">
+              <Switch
+                on={config.autoDownloadUpdates}
+                onChange={(v) => saveConfig({ autoDownloadUpdates: v })}
+              />
+              <span className="field-desc">发现新版本后自动下载，退出启动器时自动安装</span>
+            </Field>
             <Field label="检查更新">
               <button
                 className="btn sm primary"
@@ -957,9 +1065,9 @@ export function Settings() {
                 {updateChecking ? '检查中' : '检查更新'}
               </button>
               {updateInfo && updateInfo.assetUrl && (
-                <button className="btn sm" disabled={updateInstalling} onClick={installUpdate}>
+                <button className="btn sm" disabled={updateInstalling} onClick={downloadUpdate}>
                   <Icon name="download" size={13} />
-                  下载并安装 {updateInfo.version}
+                  下载 {updateInfo.version}
                 </button>
               )}
               {updateInfo && !updateInfo.assetUrl && (
@@ -971,26 +1079,121 @@ export function Settings() {
                   打开发布页手动下载
                 </button>
               )}
+              {updateInfo &&
+                (updateInfo.skipped ? (
+                  <button className="btn sm" onClick={() => void unskipUpdateVersion()}>
+                    取消跳过此版本
+                  </button>
+                ) : (
+                  <button className="btn sm" onClick={() => void skipUpdateVersion()}>
+                    跳过此版本
+                  </button>
+                ))}
             </Field>
             {updateMessage && <div className="field-desc">{updateMessage}</div>}
+            {updateInfo && (
+              <div className="field-desc">
+                新版本 {updateInfo.version}
+                {updateInfo.prerelease ? ' · 测试通道' : ''}
+                {updateInfo.releaseCount && updateInfo.releaseCount > 1
+                  ? ` · 已汇总 ${updateInfo.releaseCount} 个版本的更新说明`
+                  : ''}
+                {updateInfo.skipped ? ' · 你已跳过此版本' : ''}
+              </div>
+            )}
             {updateInfo && updateInfo.notes && (
               <pre
                 className="mono muted"
                 style={{
-                  maxHeight: 120,
+                  maxHeight: 160,
                   overflow: 'auto',
                   fontSize: 11,
                   whiteSpace: 'pre-wrap',
                   margin: 0,
                 }}
               >
-                {updateInfo.notes.slice(0, 600)}
+                {updateInfo.notes.slice(0, 2000)}
               </pre>
+            )}
+            {updateStatus?.pending && (
+              <Field label="待安装更新">
+                <span className="field-desc" style={{ margin: 0 }}>
+                  {updateStatus.pending.version || '已下载'} ·{' '}
+                  {(updateStatus.pending.size / 1024 / 1024).toFixed(1)} MB
+                </span>
+                <button
+                  className="btn sm primary"
+                  disabled={updateInstalling}
+                  onClick={() => void applyUpdateNow()}
+                >
+                  <Icon name="refresh" size={13} />
+                  立即安装并重启
+                </button>
+              </Field>
+            )}
+            {updateStatus?.backup && (
+              <Field label="版本回滚">
+                <span className="field-desc" style={{ margin: 0 }}>
+                  上一版本 {updateStatus.backup.version} 已保留
+                </span>
+                <button
+                  className="btn sm"
+                  disabled={updateInstalling}
+                  onClick={() => void rollbackUpdate()}
+                >
+                  回滚到 {updateStatus.backup.version}
+                </button>
+              </Field>
+            )}
+            {updateStatus?.lastError && (
+              <Field label="上次更新失败">
+                <span className="field-desc" style={{ margin: 0, color: 'var(--red)' }}>
+                  {updateStatus.lastError}
+                </span>
+                <button
+                  className="btn sm"
+                  onClick={() =>
+                    window.api.system.openExternal(
+                      `https://github.com/${LAUNCHER_UPDATE_REPO}/releases`,
+                    )
+                  }
+                >
+                  <Icon name="download" size={13} />
+                  打开发布页手动下载
+                </button>
+              </Field>
+            )}
+            <Field label="GitHub 加速前缀">
+              <input
+                className="input"
+                value={mirrorDraft}
+                placeholder="https://gh-proxy.com/"
+                onChange={(e) => setMirrorDraft(e.target.value)}
+                onBlur={() => {
+                  if (mirrorDraft.trim() !== config.updateMirror) {
+                    void saveConfig({ updateMirror: mirrorDraft.trim() })
+                  }
+                }}
+              />
+            </Field>
+            <div className="field-desc">
+              留空使用内置镜像；直连 GitHub 失败或更新包下载缓慢时可换用其他加速地址，需以 / 结尾。
+            </div>
+            <Field label="更新目录">
+              <button className="btn sm" onClick={() => window.api.launcher.openUpdateDir()}>
+                <Icon name="folder" size={13} />
+                打开
+              </button>
+            </Field>
+            {updateStatus?.updateDir && (
+              <div className="field-desc mono" style={{ wordBreak: 'break-all' }}>
+                {updateStatus.updateDir}
+              </div>
             )}
             <div className="settings-about-grid">
               <div className="settings-about-item">
                 <span>启动器版本</span>
-                <b>HyperZoLauncher {system?.appVersion || '1.1.0'}</b>
+                <b>HyperZoLauncher {system?.appVersion || updateStatus?.current || '1.5.0'}</b>
               </div>
               <div className="settings-about-item">
                 <span>运行环境</span>

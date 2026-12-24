@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import type { LauncherApi } from '../src/shared/api'
+import type { LauncherApi, LauncherDownloadArgs } from '../src/shared/api'
 import type { DownloadProgress, LauncherConfig, LauncherUpdate, LogLine } from '../src/shared/types'
 
 const api: LauncherApi = {
@@ -177,12 +177,22 @@ const api: LauncherApi = {
   },
   launcher: {
     checkUpdate: () => ipcRenderer.invoke('launcher:checkUpdate'),
-    installUpdate: (assetUrl: string, assetName?: string) =>
-      ipcRenderer.invoke('launcher:installUpdate', assetUrl, assetName),
+    downloadUpdate: (args: LauncherDownloadArgs) => ipcRenderer.invoke('launcher:downloadUpdate', args),
+    applyUpdate: () => ipcRenderer.invoke('launcher:applyUpdate'),
+    rollbackUpdate: () => ipcRenderer.invoke('launcher:rollbackUpdate'),
+    updateStatus: () => ipcRenderer.invoke('launcher:updateStatus'),
+    updateLog: () => ipcRenderer.invoke('launcher:updateLog'),
+    openUpdateDir: () => ipcRenderer.invoke('launcher:openUpdateDir'),
+    skipVersion: (version: string) => ipcRenderer.invoke('launcher:skipVersion', version),
     onUpdateAvailable: (cb: (update: LauncherUpdate) => void) => {
       const handler = (_e: unknown, update: LauncherUpdate) => cb(update)
       ipcRenderer.on('launcher:updateAvailable', handler)
       return () => ipcRenderer.removeListener('launcher:updateAvailable', handler)
+    },
+    onUpdateReady: (cb: (info: { version: string; message: string }) => void) => {
+      const handler = (_e: unknown, info: { version: string; message: string }) => cb(info)
+      ipcRenderer.on('launcher:updateReady', handler)
+      return () => ipcRenderer.removeListener('launcher:updateReady', handler)
     },
   },
   dialog: {

@@ -180,6 +180,12 @@ export default function App() {
         .getState()
         .toast(`发现启动器新版本 ${u.version}，可在「设置 → 启动器信息与更新」中安装`, 'info')
     })
+    // 后台预下载完成：退出启动器时自动安装
+    const offUpdateReady = window.api.launcher.onUpdateReady((info) => {
+      useStore
+        .getState()
+        .toast(`新版本 ${info.version} 已下载，退出启动器时自动安装`, 'success')
+    })
     // 游戏异常退出后，主进程会自动诊断并推送结论
     const offCrash = window.api.crash.onCrashReport((report) => {
       useStore.getState().setCrash(report)
@@ -194,6 +200,7 @@ export default function App() {
       offLaunch()
       offExit()
       offUpdate()
+      offUpdateReady()
       offCrash()
     }
   }, [])

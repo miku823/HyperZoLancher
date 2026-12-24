@@ -43,4 +43,9 @@ export const DEFAULT_CONFIG: LauncherConfig = {
   instanceOrder: [],
   downloadConcurrency: 3,
   favorites: [],
+  updateChannel: 'stable',
+  updateCheckInterval: 0,
+  updateMirror: '',
+  skippedLauncherVersion: '',
+  autoDownloadUpdates: true,
 }

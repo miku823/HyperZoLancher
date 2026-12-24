@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Icon } from '../components/icons'
 import { useStore } from '../store/useStore'
 import { formatTime } from '../utils/format'
+import type { LauncherUpdateStatus } from '../shared/types'
 
 export function Logs() {
   const logs = useStore((s) => s.logs)
@@ -13,6 +14,9 @@ export function Logs() {
   const [onlyImportant, setOnlyImportant] = useState(false)
   const [crashOpen, setCrashOpen] = useState(true)
   const [exporting, setExporting] = useState(false)
+  const [updateOpen, setUpdateOpen] = useState(true)
+  const [updateStatus, setUpdateStatus] = useState<LauncherUpdateStatus | null>(null)
+  const [updateText, setUpdateText] = useState('')
   const boxRef = useRef<HTMLDivElement>(null)
 
   const visible = onlyImportant ? logs.filter((l) => l.level !== 'game') : logs
@@ -22,6 +26,25 @@ export function Logs() {
       boxRef.current.scrollTop = boxRef.current.scrollHeight
     }
   }, [visible.length, autoScroll])
+
+  /** 读取更新状态与 update.log，用于排查自动更新失败 */
+  async function refreshUpdate() {
+    try {
+      const [status, text] = await Promise.all([
+        window.api.launcher.updateStatus(),
+        window.api.launcher.updateLog(),
+      ])
+      setUpdateStatus(status)
+      setUpdateText(text)
+    } catch {
+      setUpdateStatus(null)
+      setUpdateText('')
+    }
+  }
+
+  useEffect(() => {
+    void refreshUpdate()
+  }, [])
 
   async function exportBundle() {
     if (!crash) return
@@ -112,6 +135,61 @@ export function Logs() {
           )}
         </div>
       )}
+
+      <div className="card card-pad" style={{ flexShrink: 0 }}>
+        <div className="card-title">
+          <Icon name="refresh" size={14} />
+          启动器更新
+          <span className="hint">
+            {updateStatus
+              ? `当前 ${updateStatus.current} · ${updateStatus.channel === 'beta' ? '测试通道' : '稳定通道'}`
+              : '读取中'}
+          </span>
+          <button className="btn sm" onClick={() => setUpdateOpen((v) => !v)}>
+            {updateOpen ? '收起' : '展开'}
+          </button>
+          <button className="btn sm" onClick={() => void refreshUpdate()}>
+            <Icon name="refresh" size={13} />
+            刷新
+          </button>
+          <button className="btn sm" onClick={() => window.api.launcher.openUpdateDir()}>
+            <Icon name="folder" size={13} />
+            更新目录
+          </button>
+        </div>
+        {updateOpen && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {updateStatus?.pending && (
+              <div className="field-desc" style={{ margin: 0 }}>
+                待安装：{updateStatus.pending.version || '已下载'}，退出启动器时自动安装
+              </div>
+            )}
+            {updateStatus?.backup && (
+              <div className="field-desc" style={{ margin: 0 }}>
+                可回滚：上一版本 {updateStatus.backup.version} 仍保留在更新目录
+              </div>
+            )}
+            {updateStatus?.lastError && (
+              <div className="field-desc" style={{ margin: 0, color: 'var(--red)' }}>
+                上次更新失败：{updateStatus.lastError}（可在「设置 → 启动器信息与更新」重新下载或打开发布页手动更新）
+              </div>
+            )}
+            <pre
+              className="mono muted"
+              style={{
+                maxHeight: 150,
+                overflow: 'auto',
+                fontSize: 10.5,
+                whiteSpace: 'pre-wrap',
+                margin: 0,
+                wordBreak: 'break-all',
+              }}
+            >
+              {updateText || '暂无更新日志；完成一次检查或更新后会在这里记录替换过程与失败原因。'}
+            </pre>
+          </div>
+        )}
+      </div>
 
       <div className="log-view" ref={boxRef}>
         {visible.length === 0 ? (

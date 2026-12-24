@@ -5,6 +5,7 @@ import type {
   LaunchProgress,
   LauncherConfig,
   LauncherUpdate,
+  LauncherUpdateStatus,
   MemoryOptimizeResult,
   LocalVersion,
   ModEnvOverview,
@@ -80,6 +81,16 @@ export interface UpdateCheckResult {
   ok: boolean
   message: string
   update?: LauncherUpdate
+}
+
+/** 下载启动器更新包的参数 */
+export interface LauncherDownloadArgs {
+  assetUrl: string
+  assetName?: string
+  /** 发布方提供的 SHA256，下载后校验 */
+  sha256?: string
+  version?: string
+  notes?: string
 }
 
 export interface LauncherApi {
@@ -308,12 +319,26 @@ export interface LauncherApi {
     onChange(cb: (tasks: DownloadTask[]) => void): () => void
   }
   launcher: {
-    /** 检查 GitHub Releases 是否有新版本 */
+    /** 检查 GitHub Releases 是否有新版本（支持稳定 / 测试通道） */
     checkUpdate(): Promise<UpdateCheckResult>
-    /** 下载并安装更新（便携版会替换当前 exe 并重启） */
-    installUpdate(assetUrl: string, assetName?: string): Promise<OpResult>
+    /** 下载更新包，校验 SHA256 后等待安装（进入下载队列） */
+    downloadUpdate(args: LauncherDownloadArgs): Promise<OpResult>
+    /** 立即安装已下载的更新并重启 */
+    applyUpdate(): Promise<OpResult>
+    /** 回滚到上一版本并重启 */
+    rollbackUpdate(): Promise<OpResult>
+    /** 更新状态：当前版本、待安装更新与可回滚版本 */
+    updateStatus(): Promise<LauncherUpdateStatus>
+    /** 更新过程日志（update.log） */
+    updateLog(): Promise<string>
+    /** 打开更新包与更新日志所在目录 */
+    openUpdateDir(): Promise<void>
+    /** 跳过指定版本，不再主动提示；传空字符串取消跳过 */
+    skipVersion(version: string): Promise<string>
     /** 启动时检测到新版本的通知 */
     onUpdateAvailable(cb: (update: LauncherUpdate) => void): () => void
+    /** 新版本已下载完成，将在退出启动器时自动安装 */
+    onUpdateReady(cb: (info: { version: string; message: string }) => void): () => void
   }
   dialog: {
     pickJava(): Promise<string | null>

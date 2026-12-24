@@ -123,6 +123,16 @@ export interface LauncherConfig {
   downloadConcurrency: number
   /** 收藏的资源（模组、整合包等） */
   favorites: ResourceFavorite[]
+  /** 启动器更新通道：稳定版只取正式发布，测试版包含预发布 */
+  updateChannel: 'stable' | 'beta'
+  /** 除启动时检查外的定时检查间隔（小时），0 表示只在启动时检查 */
+  updateCheckInterval: number
+  /** 自定义 GitHub 加速前缀，空字符串使用内置镜像 */
+  updateMirror: string
+  /** 用户跳过（不再提示）的版本号 */
+  skippedLauncherVersion: string
+  /** 发现新版本后自动在后台下载，退出启动器时自动安装 */
+  autoDownloadUpdates: boolean
 }
 
 /** 收藏的资源条目 */
@@ -337,6 +347,39 @@ export interface LauncherUpdate {
   assetUrl?: string
   assetName?: string
   publishedAt: string
+  /** 测试通道中的预发布版本 */
+  prerelease?: boolean
+  /** 发布方提供的安装包 SHA256（十六进制），为空表示未提供 */
+  sha256?: string
+  /** 安装包大小（字节） */
+  assetSize?: number
+  /** 该版本已被用户跳过，不再主动提示 */
+  skipped?: boolean
+  /** 汇总的发布条目数量（从当前版本之后的全部发布） */
+  releaseCount?: number
+}
+
+/** 已下载、等待退出时安装的更新 */
+export interface PendingLauncherUpdate {
+  version: string
+  /** 更新包本地路径 */
+  file: string
+  size: number
+  downloadedAt: number
+}
+
+/** 启动器更新状态：当前版本、待安装更新与可回滚的上一版本 */
+export interface LauncherUpdateStatus {
+  current: string
+  channel: 'stable' | 'beta'
+  /** 更新包与更新日志所在目录 */
+  updateDir: string
+  logPath: string
+  pending?: PendingLauncherUpdate
+  /** 可回滚的上一版本（由上次成功更新保留） */
+  backup?: { version: string; path: string; installedAt: number }
+  /** 上次更新失败原因 */
+  lastError?: string
 }
 
 /** 可下载资源类型（对应 Modrinth 的 project_type） */
