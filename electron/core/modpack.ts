@@ -4,6 +4,7 @@ import AdmZip from 'adm-zip'
 import { ensureDir, resolveGameDir, versionsDir } from './paths'
 import { downloadFile, installFabric, installVersion, type Source } from './download'
 import { installForge, installNeoForge } from './loaders'
+import { resolveVersionJson } from './versions'
 import { detectJava, pickJava, requiredJavaMajor } from './java'
 import { cfFileInfo, cfDownloadHeaders } from './curseforge'
 import { log } from './log'
@@ -75,7 +76,10 @@ function createVersionEntry(
 ): string {
   const dir = ensureDir(path.join(versionsDir(gameDir), id))
   const now = new Date().toISOString()
-  const json = {
+  // 实例目录自带核心与加载器信息：复制客户端 jar、natives，并写入合并后的完整版本信息
+  const baseDir = path.join(versionsDir(gameDir), inheritsFrom)
+  const resolved = resolveVersionJson(gameDir, inheritsFrom)
+  let json: Record<string, unknown> = {
     id,
     inheritsFrom,
     type: 'custom',
@@ -83,7 +87,20 @@ function createVersionEntry(
     time: now,
     _modpack: displayName,
   }
+  if (resolved) {
+    const merged: Record<string, unknown> = { ...(resolved.json as unknown as Record<string, unknown>) }
+    delete merged.inheritsFrom
+    json = { ...merged, id, hyperzoCore: inheritsFrom, type: 'custom', _modpack: displayName }
+  }
   fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify(json, null, 2), 'utf-8')
+  const jarPath = path.join(dir, `${id}.jar`)
+  const baseJar = path.join(baseDir, `${inheritsFrom}.jar`)
+  if (!fs.existsSync(jarPath) && fs.existsSync(baseJar)) fs.copyFileSync(baseJar, jarPath)
+  const nativesDir = path.join(dir, 'natives')
+  const baseNatives = path.join(baseDir, 'natives')
+  if (!fs.existsSync(nativesDir) && fs.existsSync(baseNatives)) {
+    fs.cpSync(baseNatives, nativesDir, { recursive: true })
+  }
   fs.writeFileSync(
     path.join(dir, 'modpack.json'),
     JSON.stringify({ name: displayName, importedAt: Date.now(), base: inheritsFrom, ...extra }, null, 2),

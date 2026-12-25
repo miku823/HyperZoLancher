@@ -156,8 +156,14 @@ function runInstaller(
         reject(new CancelledError())
         return
       }
-      if (code === 0) resolve()
-      else reject(new Error(`${label} 安装器退出码 ${code}${tail ? `\n${tail.slice(-600)}` : ''}`))
+      if (code === 0) {
+        // 安装器偶尔退出码为 0 但实际失败，按 PCL 的经验检查输出关键字
+        if (/A problem occurred|installation failed|Install failed|Could not download/i.test(tail)) {
+          reject(new Error(`${label} 安装器报告失败${tail ? `\n${tail.slice(-600)}` : ''}`))
+          return
+        }
+        resolve()
+      } else reject(new Error(`${label} 安装器退出码 ${code}${tail ? `\n${tail.slice(-600)}` : ''}`))
     })
   })
 }
@@ -192,7 +198,7 @@ export function mergeLoaderIntoCore(
   targetId?: string,
 ): string {
   const target = (targetId || '').trim() || mc
-  if (!loaderId || loaderId === target) return target
+  if (!loaderId) throw new Error('未能确定安装器生成的加载器版本')
   const resolved = resolveVersionJson(gameDir, loaderId)
   if (!resolved) throw new Error('未能读取新安装的加载器版本信息')
   const merged: Record<string, any> = { ...resolved.json, id: target }
@@ -203,8 +209,21 @@ export function mergeLoaderIntoCore(
   fs.writeFileSync(versionJsonPath(gameDir, target), JSON.stringify(merged, null, 2), 'utf-8')
   // 记录加载器信息：核心被重新安装覆盖时可自动恢复，不会出现加载器丢失
   writeLoaderSidecar(gameDir, target, { loader, version: loaderId, json: merged })
-  // 删除独立的加载器版本目录
-  fs.rmSync(path.join(versionsDir(gameDir), loaderId), { recursive: true, force: true })
+  // 核心与加载器同目录：目标目录缺少客户端 jar 或 natives 时从原版目录补齐
+  const targetJar = path.join(versionsDir(gameDir), target, `${target}.jar`)
+  const coreJar = path.join(versionsDir(gameDir), mc, `${mc}.jar`)
+  if (!fs.existsSync(targetJar) && fs.existsSync(coreJar)) {
+    fs.copyFileSync(coreJar, targetJar)
+  }
+  const targetNatives = path.join(versionsDir(gameDir), target, 'natives')
+  const coreNatives = path.join(versionsDir(gameDir), mc, 'natives')
+  if (!fs.existsSync(targetNatives) && fs.existsSync(coreNatives)) {
+    fs.cpSync(coreNatives, targetNatives, { recursive: true })
+  }
+  // 删除独立的加载器版本目录；目标目录即安装器目录时保留
+  if (loaderId !== target) {
+    fs.rmSync(path.join(versionsDir(gameDir), loaderId), { recursive: true, force: true })
+  }
   // 后台静默自检：不启动游戏，只校验合并结果
   const check = selfCheckVersion(gameDir, target)
   log(check.ok ? 'info' : 'warn', `加载器自检：${check.message}`)
@@ -333,8 +352,30 @@ export async function installForge(opts: LoaderInstallOptions): Promise<string> 
 
     before = versionSnapshot(gameDir)
     await runInstaller(opts.javaPath, dest, gameDir, `Forge ${version}`, opts.onProgress, signal)
+    // 安装器退出码正常也可能漏生成关键库，参照 PCL 的安装后校验
+    const forgeLibDir = path.join(
+      gameDir,
+      'libraries',
+      'net',
+      'minecraftforge',
+      'forge',
+      `${opts.mc}-${version}`,
+    )
+    const missingForge = ['universal', 'client'].filter(
+      (suffix) => !fs.existsSync(path.join(forgeLibDir, `forge-${opts.mc}-${version}-${suffix}.jar`)),
+    )
+    if (missingForge.length) {
+      throw new Error(
+        `Forge 安装器未生成 ${missingForge.map((suffix) => `${suffix}.jar`).join('、')}，请在版本页重试或切换下载源`,
+      )
+    }
     const loaderId = findNewVersion(before, gameDir, opts.mc)
     const id = mergeLoaderIntoCore(gameDir, opts.mc, loaderId, 'forge', targetId)
+    // 安装器可能额外生成中间版本目录，只保留合并后的目标，避免版本列表出现多个核心
+    for (const v of scanVersions(gameDir)) {
+      if (v.id === id || before.has(v.id)) continue
+      fs.rmSync(path.join(versionsDir(gameDir), v.id), { recursive: true, force: true })
+    }
     log('info', `Forge ${opts.mc}-${version} 安装完成，已合并到版本 ${id}（加载器与游戏核心同目录）`)
     opts.onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
     return id
@@ -410,6 +451,11 @@ export async function installNeoForge(opts: LoaderInstallOptions): Promise<strin
     await runInstaller(opts.javaPath, dest, gameDir, `NeoForge ${version}`, opts.onProgress, signal)
     const loaderId = findNewVersion(before, gameDir, opts.mc)
     const id = mergeLoaderIntoCore(gameDir, opts.mc, loaderId, 'neoforge', targetId)
+    // 安装器可能额外生成中间版本目录，只保留合并后的目标，避免版本列表出现多个核心
+    for (const v of scanVersions(gameDir)) {
+      if (v.id === id || before.has(v.id)) continue
+      fs.rmSync(path.join(versionsDir(gameDir), v.id), { recursive: true, force: true })
+    }
     log('info', `NeoForge ${version} 安装完成，已合并到版本 ${id}（加载器与游戏核心同目录）`)
     opts.onProgress({ stage: 'finish', message: '安装完成', current: 1, total: 1 })
     return id

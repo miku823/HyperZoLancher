@@ -2,11 +2,10 @@ import { useState } from 'react'
 import { Icon } from './icons'
 import { useStore } from '../store/useStore'
 
-/** 体检的五项固定条目；未体检时不显示圆圈，只保留占位对齐 */
+/** 体检的四项固定条目；未体检时不显示圆圈，只保留占位对齐 */
 const CHECKS: Array<{ id: string; title: string }> = [
   { id: 'java', title: 'Java 运行时' },
   { id: 'version', title: '游戏版本' },
-  { id: 'mods', title: 'Mod 文件' },
   { id: 'memory', title: '内存' },
   { id: 'disk', title: '磁盘空间' },
 ]

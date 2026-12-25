@@ -393,7 +393,12 @@ export async function checkLauncherUpdate(
   if (!opts.force) {
     const cached = readCheckCache()
     if (cached && cached.channel === channel && Date.now() - cached.time < CHECK_CACHE_MS) {
-      return refreshSkipped(cached.result)
+      const update = cached.result.update
+      // 替换完成后版本号已变化，缓存里的旧结论要作废，避免反复提示同一个版本
+      if (!update || compareVersion(update.version, app.getVersion()) > 0) {
+        return refreshSkipped(cached.result)
+      }
+      return { ok: false, message: '当前已是最新版本' }
     }
   }
   if (inFlightCheck) return inFlightCheck
@@ -1052,6 +1057,13 @@ export function initUpdateState(): void {
       writeUpdateLog(`退出后更新已完成：${state.current}`)
       writeState({ ...state, applying: false, backup: '' })
       state = { ...state, applying: false, backup: '' }
+      // 更新完成后立即作废检查缓存与待安装记录，否则重启后仍会提示发现新版本
+      try {
+        fs.rmSync(checkCacheFile(), { force: true })
+      } catch {
+        /* 忽略 */
+      }
+      clearPendingUpdate()
     } else {
       const message = '更新未完成：启动器退出后未能替换文件，请重新下载更新包'
       writeUpdateLog(`退出后更新未完成：当前仍为 ${app.getVersion()}，目标 ${state.current}`)

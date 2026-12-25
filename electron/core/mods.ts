@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import AdmZip from 'adm-zip'
+import { shell } from 'electron'
 import { modsDir, resolveGameDir, ensureDir } from './paths'
 import { downloadFile } from './download'
 import { netFetch } from './http'
@@ -371,9 +372,10 @@ export function toggleMod(gameDirInput: string | undefined, filePath: string, en
   }
 }
 
-export function deleteMod(filePath: string): boolean {
+export async function deleteMod(filePath: string): Promise<boolean> {
   try {
-    fs.rmSync(filePath, { force: true })
+    // 删除到系统回收站，误删后可以手动恢复
+    await shell.trashItem(filePath)
     return true
   } catch {
     return false

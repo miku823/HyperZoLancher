@@ -20,7 +20,6 @@ export default function App() {
   const init = useStore((s) => s.init)
   const [bgUrl, setBgUrl] = useState('')
   const [dragging, setDragging] = useState(false)
-  const [importingPack, setImportingPack] = useState(false)
   const [importingMod, setImportingMod] = useState(false)
 
   // 拖入整合包：松开后自动识别文件并安装
@@ -88,8 +87,7 @@ export default function App() {
         state.toast('仅支持拖入 .jar 模组或 .mrpack / .zip 整合包', 'error')
         return
       }
-      setImportingPack(true)
-      // 导入任务已进入下载队列：切回主页并展开下载任务中心
+      // 导入任务已进入下载队列：切回主页并展开下载任务中心，不再额外遮挡界面
       state.setPage('home')
       setTimeout(() => window.dispatchEvent(new Event('launcher:openTasks')), 120)
       try {
@@ -109,8 +107,6 @@ export default function App() {
         }
       } catch (err) {
         state.toast(`导入失败：${(err as Error).message}`, 'error')
-      } finally {
-        setImportingPack(false)
       }
     }
     window.addEventListener('dragover', onDragOver)
@@ -246,7 +242,7 @@ export default function App() {
           {page === 'logs' && <Logs />}
         </main>
       </div>
-      {dragging && !importingPack && !importingMod && (
+      {dragging && !importingMod && (
         <div className="drop-overlay">
           <div className="drop-box">
             <Icon name="cube" size={30} />
@@ -255,11 +251,11 @@ export default function App() {
           </div>
         </div>
       )}
-      {(importingPack || importingMod) && (
+      {importingMod && (
         <div className="drop-overlay busy">
           <div className="drop-box">
             <Icon name="refresh" size={26} className="spin" />
-            <div className="drop-title">{importingMod ? '正在安装模组…' : '正在导入整合包…'}</div>
+            <div className="drop-title">正在安装模组…</div>
             <div className="drop-desc">可在左下角的下载任务中心查看进度</div>
           </div>
         </div>

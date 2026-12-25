@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { shell } from 'electron'
 import AdmZip from 'adm-zip'
 import { librariesDir, versionsDir, resolveGameDir } from './paths'
 import { checkRules } from './rules'
@@ -380,12 +381,17 @@ export function scanVersions(gameDirInput?: string): LocalVersion[] {
   return result
 }
 
-export function deleteVersion(gameDirInput: string | undefined, id: string): boolean {
+export async function deleteVersion(gameDirInput: string | undefined, id: string): Promise<boolean> {
   const gameDir = resolveGameDir(gameDirInput)
   const dir = path.join(versionsDir(gameDir), id)
   if (!fs.existsSync(dir)) return false
-  fs.rmSync(dir, { recursive: true, force: true })
-  return true
+  try {
+    // 删除到系统回收站，误删后可以手动恢复
+    await shell.trashItem(dir)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** Maven 坐标 -> 磁盘相对路径 */

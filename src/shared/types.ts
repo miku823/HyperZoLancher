@@ -752,7 +752,7 @@ export interface DiskCleanResult {
   detail: Array<{ kind: DiskCleanKind; freed: number }>
 }
 
-export type HealthCheckId = 'java' | 'version' | 'mods' | 'memory' | 'disk'
+export type HealthCheckId = 'java' | 'version' | 'memory' | 'disk'
 export interface HealthCheck {
   id: HealthCheckId
   title: string

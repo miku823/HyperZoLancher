@@ -341,104 +341,6 @@ function fileList(items: ModJarInfo[]): string {
   return `${names.join('、')}${items.length > names.length ? ` 等 ${items.length} 个文件` : ''}`
 }
 
-async function inspectMods(instanceDir: string, currentLoader: LoaderType): Promise<ModInspection> {
-  const dir = path.join(instanceDir, 'mods')
-  if (!fs.existsSync(dir)) {
-    return {
-      check: {
-        id: 'mods',
-        title: 'Mod 文件',
-        status: 'ok',
-        message: '未安装 Mod',
-        detail: `${dir} 不存在，按无 Mod 启动。`,
-        repairable: false,
-      },
-      disablePaths: [],
-    }
-  }
-
-  let entries: fs.Dirent[]
-  try {
-    entries = await fs.promises.readdir(dir, { withFileTypes: true })
-  } catch (err) {
-    return {
-      check: {
-        id: 'mods',
-        title: 'Mod 文件',
-        status: 'warn',
-        message: '无法读取 mods 目录',
-        detail: `${errorMessage(err)}\n这只是检查失败的警告，不会据此禁用任何文件。`,
-        repairable: false,
-      },
-      disablePaths: [],
-    }
-  }
-
-  const jars: ModJarInfo[] = []
-  for (const entry of entries) {
-    if (!entry.isFile() || !/\.jar(?:\.disabled)?$/i.test(entry.name)) continue
-    const filePath = path.join(dir, entry.name)
-    jars.push({
-      fileName: entry.name,
-      filePath,
-      enabled: !/\.disabled$/i.test(entry.name),
-      ...(await readModJar(filePath, entry.name)),
-    })
-    // 每个 Jar 后让出事件循环，检查大量 Mod 时界面仍可操作
-    await yieldTick()
-  }
-
-  const enabledCorrupt = jars.filter((jar) => jar.enabled && jar.corrupt)
-  const disabledCorrupt = jars.filter((jar) => !jar.enabled && jar.corrupt)
-  const mismatched = jars.filter(
-    (jar) => jar.enabled && !jar.corrupt && jar.known && !loaderMatches(currentLoader, jar.loaders),
-  )
-  const unknown = jars.filter((jar) => !jar.corrupt && !jar.known)
-
-  const byName = new Map<string, ModJarInfo[]>()
-  for (const jar of jars) {
-    if (jar.corrupt || !jar.displayName) continue
-    const key = jar.displayName.trim().toLocaleLowerCase()
-    const group = byName.get(key) || []
-    group.push(jar)
-    byName.set(key, group)
-  }
-  const duplicates = [...byName.values()].filter((group) => group.length > 1)
-
-  const errors: string[] = []
-  const warnings: string[] = []
-  if (enabledCorrupt.length) errors.push(`损坏的启用 Mod：${fileList(enabledCorrupt)}`)
-  if (mismatched.length) {
-    errors.push(`与当前 ${currentLoader} 加载器明显不匹配的启用 Mod：${fileList(mismatched)}`)
-  }
-  if (disabledCorrupt.length) warnings.push(`已禁用的损坏 Jar：${fileList(disabledCorrupt)}`)
-  if (unknown.length) warnings.push(`无法识别的 Jar：${fileList(unknown)}（仅警告，不自动禁用）`)
-  for (const group of duplicates) {
-    warnings.push(`重复 displayName「${group[0].displayName}」：${fileList(group)}（仅警告）`)
-  }
-
-  const disablePaths = [...enabledCorrupt, ...mismatched].map((jar) => jar.filePath)
-  const status = errors.length ? 'error' : warnings.length ? 'warn' : 'ok'
-  const message = errors.length
-    ? `发现 ${enabledCorrupt.length + mismatched.length} 个可能阻止启动的 Mod 文件`
-    : warnings.length
-      ? `Mod 检查有 ${warnings.length} 项警告`
-      : jars.length
-        ? `${jars.length} 个 Mod 文件检查通过`
-        : '未安装 Mod'
-  return {
-    check: {
-      id: 'mods',
-      title: 'Mod 文件',
-      status,
-      message,
-      detail: [...errors, ...warnings].join('\n') || `${dir}\n未发现损坏、加载器不匹配或重复名称。`,
-      repairable: disablePaths.length > 0,
-    },
-    disablePaths,
-  }
-}
-
 /** 内存检查：内存上限是否超过物理内存、当前可用内存是否够用 */
 function inspectMemory(requiredMB: number | undefined): HealthCheck {
   const total = totalMemoryMB()
@@ -792,57 +694,6 @@ function availableDisabledPath(filePath: string): string {
   }
 }
 
-async function repairMods(args: RepairArgs): Promise<{ ok: boolean; message: string }> {
-  const { rootDir, instanceDir, versionId, onProgress, signal } = args
-  try {
-    throwIfCancelled(signal)
-    const currentLoader = scanVersions(rootDir).find((item) => item.id === versionId)?.loader || 'unknown'
-    const before = await inspectMods(instanceDir, currentLoader)
-    if (!before.disablePaths.length) {
-      const message = before.check.status === 'warn'
-        ? '没有可安全自动禁用的 Mod；无法识别或重复名称项仍仅作为警告保留'
-        : '没有需要禁用的损坏或加载器不匹配 Mod'
-      onProgress({ stage: 'finish', message, current: 0, total: 0 })
-      return { ok: true, message }
-    }
-
-    const failures: string[] = []
-    const total = before.disablePaths.length
-    let renamed = 0
-    for (let index = 0; index < before.disablePaths.length; index++) {
-      throwIfCancelled(signal)
-      const source = before.disablePaths[index]
-      const file = path.basename(source)
-      onProgress({ stage: 'resource', message: `正在禁用 ${file}…`, current: index, total, file })
-      if (!fs.existsSync(source)) continue
-      try {
-        const target = availableDisabledPath(source)
-        fs.renameSync(source, target)
-        renamed++
-      } catch (err) {
-        failures.push(`${file}：${errorMessage(err)}`)
-      }
-    }
-    throwIfCancelled(signal)
-
-    const after = await inspectMods(instanceDir, currentLoader)
-    if (failures.length || after.check.status === 'error' || after.disablePaths.length) {
-      throw new Error(
-        `${failures.join('；')}${failures.length && after.disablePaths.length ? '；' : ''}` +
-          `${after.disablePaths.length ? `仍有 ${after.disablePaths.length} 个问题文件处于启用状态` : ''}`,
-      )
-    }
-    const message = `已将 ${renamed} 个损坏或加载器不匹配的 Mod 重命名为 .disabled，并通过复查`
-    onProgress({ stage: 'finish', message, current: renamed, total })
-    return { ok: true, message }
-  } catch (err) {
-    const cancelled = isCancelled(err)
-    const message = cancelled ? 'Mod 修复已取消，未报告为修复成功' : `Mod 修复失败：${errorMessage(err)}`
-    onProgress({ stage: cancelled ? 'cancelled' : 'error', message, current: 0, total: 0 })
-    return { ok: false, message }
-  }
-}
-
 export async function repairHealth(args: {
   rootDir: string
   instanceDir: string
@@ -859,6 +710,5 @@ export async function repairHealth(args: {
   }
   if (!args.versionId.trim()) return { ok: false, message: '未指定要修复的游戏版本' }
   if (args.id === 'version') return repairVersion(args)
-  if (args.id === 'mods') return repairMods(args)
   return { ok: false, message: `不支持的体检修复项：${String(args.id)}` }
 }

@@ -1,8 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
 import {
+  APP_DIR,
   assetsDir,
   ensureDir,
   isolatedGameDir,
@@ -13,8 +14,37 @@ import {
 import { findClientJar, mavenToPath, resolveVersionJson, type RawVersionJson } from './versions'
 import { checkRules, resolveArgs } from './rules'
 import { log } from './log'
-import { probeJava, requiredJavaMajor } from './java'
+import { detectJava, probeJava, requiredJavaMajor } from './java'
 import type { LaunchResult } from '../../src/shared/types'
+
+/** 短路径缓存：同一路径在一次启动中只解析一次 */
+const shortPathCache = new Map<string, string>()
+
+/**
+ * 转换为 Windows 8.3 短路径：
+ * JVM 参数里的中文与空格容易在其他编码下失真，短路径是纯 ASCII，可避免 classpath、
+ * natives、gameDir 在 Forge 的 ignoreList 与参数解析中失配。非 Windows 或卷未启用
+ * 8.3 名称时原样返回。
+ */
+function toShortPath(p: string): string {
+  if (process.platform !== 'win32' || !p || /^[\x00-\x7F]*$/.test(p)) return p
+  const cached = shortPathCache.get(p)
+  if (cached) return cached
+  let result = p
+  try {
+    const out = execFileSync('cmd', ['/d', '/c', `for %I in ("${p}") do @echo %~sI`], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+    })
+    const line = out.trim().split(/\r?\n/).filter(Boolean).pop() || ''
+    if (line && !/[^\x00-\x7F]/.test(line)) result = line
+  } catch {
+    /* 卷未启用 8.3 名称时保持原路径 */
+  }
+  shortPathCache.set(p, result)
+  return result
+}
 
 export interface LaunchAccount {
   name: string
@@ -129,30 +159,49 @@ export function buildLaunchCommand(
     log('warn', `缺少 ${missing.length} 个依赖库，可能导致启动失败：${missing.slice(0, 5).join(', ')}…`)
   }
   const clientJar = findClientJar(rootDir, versionId)
-  if (clientJar) cpEntries.push(clientJar)
-  else log('warn', '未找到客户端 jar，启动可能失败')
+  // 中文路径会让 JVM 参数与 -DignoreList 的编码不一致，Forge 会因此加载不到重映射后的游戏类；
+  // 客户端 jar 复制一份到纯 ASCII 的运行时目录，保证 classpath 与 ignoreList 中的名字一致
+  let launchVersionName = versionId
+  if (clientJar) {
+    if (/[^\x00-\x7F]/.test(clientJar)) {
+      const runtimeDir = ensureDir(path.join(APP_DIR, 'runtime'))
+      const name = `client-${crypto
+        .createHash('sha1')
+        .update(clientJar.toLowerCase())
+        .digest('hex')
+        .slice(0, 12)}.jar`
+      const target = path.join(runtimeDir, name)
+      if (!fs.existsSync(target) || fs.statSync(target).size !== fs.statSync(clientJar).size) {
+        fs.copyFileSync(clientJar, target)
+      }
+      cpEntries.push(target)
+      launchVersionName = name.slice(0, -4)
+    } else {
+      cpEntries.push(clientJar)
+    }
+  } else log('warn', '未找到客户端 jar，启动可能失败')
 
-  const classpath = cpEntries.join(path.delimiter)
+  const classpath = cpEntries.map(toShortPath).join(path.delimiter)
   const assetIndex = json.assetIndex?.id || json.assets || 'legacy'
 
   const vars: Record<string, string> = {
     auth_player_name: account.name,
-    version_name: versionId,
-    game_directory: gameDir,
-    assets_root: assetRoot,
-    game_assets: path.join(assetRoot, 'virtual', 'legacy'),
+    version_name: launchVersionName,
+    game_directory: toShortPath(gameDir),
+    assets_root: toShortPath(assetRoot),
+    game_assets: toShortPath(path.join(assetRoot, 'virtual', 'legacy')),
     assets_index_name: assetIndex,
     auth_uuid: account.uuid,
     auth_access_token: account.accessToken || '0',
     auth_session: account.accessToken ? `token:${account.accessToken}` : '-',
     user_type: account.userType,
     version_type: json.type || 'release',
-    natives_directory: nativesDir,
+    natives_directory: toShortPath(nativesDir),
     launcher_name: 'HyperZoLauncher',
     launcher_version: '1.0.0',
     classpath,
     classpath_separator: path.delimiter,
-    library_directory: libRoot,
+    library_directory: toShortPath(libRoot),
     resolution_width: String(opts.width),
     resolution_height: String(opts.height),
     user_properties: '{}',
@@ -323,7 +372,7 @@ export async function launchGame(opts: LaunchOptions): Promise<LaunchResult> {
   if (!javaPath || !fs.existsSync(javaPath)) {
     return { ok: false, message: '未找到可用的 Java，请在设置中指定 Java 路径。' }
   }
-  const info = await probeJava(javaPath)
+  let info = await probeJava(javaPath)
   if (!info) {
     return { ok: false, message: `无法执行 Java：${javaPath}` }
   }
@@ -331,6 +380,21 @@ export async function launchGame(opts: LaunchOptions): Promise<LaunchResult> {
     return {
       ok: false,
       message: `该版本需要 Java ${required} 或更高，当前为 Java ${info.major}。请在设置中切换 Java。`,
+    }
+  }
+  // Forge / NeoForge 对 Java 大版本有上限：过高会在早期加载阶段长时间卡住
+  const declaredJava = json.javaVersion?.majorVersion
+  if (declaredJava && info.major > declaredJava) {
+    const fallback = (await detectJava()).find((item) => item.major === declaredJava)
+    if (fallback) {
+      log('warn', `Java ${info.major} 高于该版本期望的 Java ${declaredJava}，已自动切换到 ${fallback.path}`)
+      opts.onStage?.(`已切换到 Java ${declaredJava}（Java ${info.major} 可能导致加载卡住）`, 42)
+      javaPath = fallback.path
+      info = fallback
+    } else {
+      const message = `当前 Java ${info.major} 高于该版本期望的 Java ${declaredJava}，Forge 整合包可能卡在加载界面，建议在设置中切换到 Java ${declaredJava}`
+      log('warn', message)
+      opts.onStage?.(message, 42)
     }
   }
 
