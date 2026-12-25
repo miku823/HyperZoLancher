@@ -517,14 +517,13 @@ export async function checkHealth(args: HealthArgs): Promise<HealthReport | null
   const versions = scanVersions(args.rootDir)
   const version = versions.find((item) => item.id === versionId)
   const resolved = resolveVersionJson(args.rootDir, versionId)
-  const currentLoader = version?.loader || 'unknown'
 
   const java = await inspectJava(versionId, version, resolved?.json, args.javaPath)
   const versionCheck = inspectVersion(args.rootDir, versionId)
-  const mods = (await inspectMods(args.instanceDir, currentLoader)).check
   const memory = inspectMemory(args.memoryMB)
   const disk = await inspectDisk(args.instanceDir)
-  const checks = [java, versionCheck, mods, memory, disk]
+  // 启动体检不再包含 Mod 检测项：Mod 问题交给模组页与崩溃诊断处理
+  const checks = [java, versionCheck, memory, disk]
   return {
     versionId,
     time: Date.now(),

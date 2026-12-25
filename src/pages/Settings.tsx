@@ -830,8 +830,6 @@ export function Settings() {
             </div>
           </Section>
 
-          <ShareCloudSection />
-
           <Section title="下载设置" icon="download">
             <Field label="下载源">
               <select
@@ -1205,6 +1203,8 @@ export function Settings() {
               </div>
             </Field>
           </Section>
+
+          <ShareCloudSection />
 
           <Section title="启动器信息与更新" icon="refresh">
             <Field label="更新通道">

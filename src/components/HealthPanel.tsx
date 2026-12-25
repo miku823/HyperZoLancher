@@ -64,7 +64,7 @@ export function HealthPanel() {
   const summary = !versionId
     ? '请先选择游戏版本'
     : loading && !report
-      ? '正在检查 Java、游戏文件、Mod、内存与磁盘…'
+      ? '正在检查 Java、游戏文件、内存与磁盘…'
       : !report
         ? '启动游戏时会自动检查'
         : report.ok
@@ -118,7 +118,7 @@ export function HealthPanel() {
         <div className="health-actions">
           <button
             className="btn sm"
-            title="重新检查 Java、游戏文件、Mod、内存与磁盘"
+            title="重新检查 Java、游戏文件、内存与磁盘"
             disabled={loading || repairing || !versionId}
             onClick={() => void runCheck()}
           >

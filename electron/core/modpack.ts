@@ -299,6 +299,7 @@ async function importCurseForgeZip(
         javaPath,
         source: opts.source,
         onProgress: opts.onProgress,
+        targetId: `${mcVersion}-neoforge-${loader.version}`,
         signal: opts.signal,
       })
     } else if (loader.type === 'forge') {
@@ -310,6 +311,7 @@ async function importCurseForgeZip(
         javaPath,
         source: opts.source,
         onProgress: opts.onProgress,
+        targetId: `${mcVersion}-forge-${loader.version}`,
         signal: opts.signal,
       })
     } else {
@@ -440,6 +442,7 @@ async function importMrpack(
         javaPath,
         source: opts.source,
         onProgress: opts.onProgress,
+        targetId: `${mcVersion}-neoforge-${deps.neoforge}`,
         signal: opts.signal,
       })
     } else if (deps.forge) {
@@ -451,6 +454,7 @@ async function importMrpack(
         javaPath,
         source: opts.source,
         onProgress: opts.onProgress,
+        targetId: `${mcVersion}-forge-${deps.forge}`,
         signal: opts.signal,
       })
     } else if (deps.quilt) {

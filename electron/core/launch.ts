@@ -58,12 +58,20 @@ export function offlineUuid(name: string): string {
   return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20)}`
 }
 
+/** 依赖去重键：同 group:artifact 的同一 classifier 视为同一库 */
+function libKey(name: string): string {
+  const [group, artifact, , classifier] = name.split(':')
+  return `${group}:${artifact}:${classifier || ''}`.toLowerCase()
+}
+
 interface BuildResult {
   javaArgs: string[]
   mainClass: string
   gameArgs: string[]
   classpath: string
   nativesDir: string
+  /** 启动前缺失的依赖库，供界面提示 */
+  missingLibraries: string[]
 }
 
 export function buildLaunchCommand(
@@ -90,18 +98,35 @@ export function buildLaunchCommand(
   // ---- classpath ----
   const cpEntries: string[] = []
   const missing: string[] = []
+  // 同一 group:artifact(:classifier) 只保留后出现的版本：
+  // 合并加载器时父版本库在前、加载器库在后，避免同一依赖的两个版本同时进 classpath
+  const selected = new Map<string, string>()
   for (const lib of json.libraries || []) {
     if (!checkRules(lib.rules)) continue
     if (lib.natives) continue
     const artifact = lib.downloads?.artifact
-    const rel = artifact?.path || (lib.name ? mavenToPath(lib.name) : null)
-    if (!rel) continue
-    const full = path.join(libRoot, rel.replace(/\//g, path.sep))
-    if (fs.existsSync(full)) cpEntries.push(full)
-    else missing.push(lib.name || rel)
+    const candidates: string[] = []
+    if (artifact?.path) candidates.push(path.join(libRoot, artifact.path.replace(/\//g, path.sep)))
+    if (lib.name) {
+      candidates.push(path.join(libRoot, mavenToPath(lib.name).replace(/\//g, path.sep)))
+      // Forge 的 universal 等带 classifier 的坐标，安装器目录里通常不带 classifier 后缀
+      const parts = lib.name.split(':')
+      if (parts.length >= 4) {
+        candidates.push(path.join(libRoot, mavenToPath(parts.slice(0, 3).join(':')).replace(/\//g, path.sep)))
+      }
+    }
+    const full = candidates.find((item) => fs.existsSync(item))
+    if (!full) {
+      missing.push(lib.name || artifact?.path || '未知依赖')
+      continue
+    }
+    const key = lib.name ? libKey(lib.name) : full.toLowerCase()
+    if (selected.has(key)) selected.delete(key)
+    selected.set(key, full)
   }
+  cpEntries.push(...selected.values())
   if (missing.length) {
-    log('warn', `缺少 ${missing.length} 个依赖库，可能导致启动失败：${missing.slice(0, 3).join(', ')}…`)
+    log('warn', `缺少 ${missing.length} 个依赖库，可能导致启动失败：${missing.slice(0, 5).join(', ')}…`)
   }
   const clientJar = findClientJar(rootDir, versionId)
   if (clientJar) cpEntries.push(clientJar)
@@ -221,7 +246,11 @@ export function buildLaunchCommand(
   }
 
   const mainClass = json.mainClass || 'net.minecraft.client.main.Main'
-  return { javaArgs, mainClass, gameArgs, classpath, nativesDir }
+  // Forge / NeoForge 的启动目标由版本信息提供，缺失时给出可操作的提示
+  if (/modlauncher|BootstrapLauncher/i.test(mainClass) && !gameArgs.includes('--launchTarget')) {
+    log('warn', '加载器版本信息缺少 --launchTarget 参数，可能需要在版本页重新安装加载器')
+  }
+  return { javaArgs, mainClass, gameArgs, classpath, nativesDir, missingLibraries: missing }
 }
 
 let runningProcess: ChildProcess | null = null
@@ -322,6 +351,11 @@ export async function launchGame(opts: LaunchOptions): Promise<LaunchResult> {
     height: opts.height,
     fullscreen: opts.fullscreen,
   })
+
+  if (built.missingLibraries.length) {
+    opts.onStage?.(`缺少 ${built.missingLibraries.length} 个依赖库，游戏可能无法启动，请在版本页修复`, 58)
+    log('warn', `启动前缺少依赖库：${built.missingLibraries.slice(0, 5).join(', ')}`)
+  }
 
   const args = [...built.javaArgs, built.mainClass, ...built.gameArgs]
   // 版本独立设置中的自定义游戏参数

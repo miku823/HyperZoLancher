@@ -964,17 +964,20 @@ function registerIpc() {
       let targetExisted = false
       try {
         root = gameDirOf(gameDir)
-        targetId = (name || '').trim() || mc
+        const loaderVersion = version?.trim() || (await fetchForgeVersions(mc))[0]
+        if (!loaderVersion) return { ok: false, message: `未找到 Minecraft ${mc} 的 Forge 版本` }
+        // 与 Fabric 一致：原版核心与加载器放在同一个独立版本目录，不覆盖原版版本
+        targetId = (name || '').trim() || `${mc}-forge-${loaderVersion}`
         targetExisted = fs.existsSync(path.join(versionsDir(root), targetId))
         const invalid = validateVersionName(targetId)
         if (invalid) return { ok: false, message: invalid }
-        if (targetId !== mc && fs.existsSync(path.join(versionsDir(root), targetId))) {
+        if (fs.existsSync(path.join(versionsDir(root), targetId))) {
           return { ok: false, message: `已存在同名版本「${targetId}」，请修改版本名称` }
         }
         const javaPath = await resolveInstallerJava(mc)
         const id = await installForge({
           mc,
-          version,
+          version: loaderVersion,
           gameDir: root,
           javaPath,
           source,
@@ -1012,17 +1015,20 @@ function registerIpc() {
       let targetExisted = false
       try {
         root = gameDirOf(gameDir)
-        targetId = (name || '').trim() || mc
+        const loaderVersion = version?.trim() || (await fetchNeoForgeVersions(mc))[0]
+        if (!loaderVersion) return { ok: false, message: `未找到 Minecraft ${mc} 的 NeoForge 版本` }
+        // 与 Fabric 一致：原版核心与加载器放在同一个独立版本目录，不覆盖原版版本
+        targetId = (name || '').trim() || `${mc}-neoforge-${loaderVersion}`
         targetExisted = fs.existsSync(path.join(versionsDir(root), targetId))
         const invalid = validateVersionName(targetId)
         if (invalid) return { ok: false, message: invalid }
-        if (targetId !== mc && fs.existsSync(path.join(versionsDir(root), targetId))) {
+        if (fs.existsSync(path.join(versionsDir(root), targetId))) {
           return { ok: false, message: `已存在同名版本「${targetId}」，请修改版本名称` }
         }
         const javaPath = await resolveInstallerJava(mc)
         const id = await installNeoForge({
           mc,
-          version,
+          version: loaderVersion,
           gameDir: root,
           javaPath,
           source,

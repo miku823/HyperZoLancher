@@ -140,14 +140,26 @@ export function resolveVersionJson(gameDir: string, id: string, depth = 0): { js
   return { json, chain: [id] }
 }
 
-/** 客户端 jar：自身没有时向上找父版本 */
+/** 客户端 jar：自身没有时查找合并记录与父版本 */
 export function findClientJar(gameDir: string, id: string): string | null {
   let current: string | undefined = id
   let guard = 0
   while (current && guard++ < 8) {
     const jar = path.join(versionsDir(gameDir), current, `${current}.jar`)
     if (fs.existsSync(jar)) return jar
-    const json = readVersionJson(gameDir, current)
+    const json = readVersionJson(gameDir, current) as
+      | { inheritsFrom?: string; jar?: string; hyperzoCore?: string }
+      | null
+    // 合并后的自定义实例：核心 jar 记录在 hyperzoCore
+    if (json?.hyperzoCore && json.hyperzoCore !== current) {
+      const coreJar = path.join(versionsDir(gameDir), json.hyperzoCore, `${json.hyperzoCore}.jar`)
+      if (fs.existsSync(coreJar)) return coreJar
+    }
+    // Forge 等加载器 json 的 jar 字段指向原版核心
+    if (json?.jar && json.jar !== current) {
+      const loaderJar = path.join(versionsDir(gameDir), json.jar, `${json.jar}.jar`)
+      if (fs.existsSync(loaderJar)) return loaderJar
+    }
     current = json?.inheritsFrom
   }
   return null

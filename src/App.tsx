@@ -89,6 +89,9 @@ export default function App() {
         return
       }
       setImportingPack(true)
+      // 导入任务已进入下载队列：切回主页并展开下载任务中心
+      state.setPage('home')
+      setTimeout(() => window.dispatchEvent(new Event('launcher:openTasks')), 120)
       try {
         const res = await window.api.modpack.importFile(
           filePath,
