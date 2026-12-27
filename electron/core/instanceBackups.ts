@@ -3,6 +3,7 @@ import path from 'node:path'
 import AdmZip from 'adm-zip'
 import { app } from 'electron'
 import { ensureDir, versionsDir } from './paths'
+import { coreVersionFromLoaderId } from './versions'
 import type { InstanceBackup } from '../../src/shared/types'
 
 const GAME_DIRECTORIES = ['mods', 'config', 'saves', 'shaderpacks', 'resourcepacks']
@@ -146,7 +147,10 @@ function detectCoreVersion(versionDir: string, versionId: string): string {
     loader?.id,
     versionId,
   ]
-  return candidates.find((value): value is string => typeof value === 'string' && !!value.trim()) || versionId
+  const raw =
+    candidates.find((value): value is string => typeof value === 'string' && !!value.trim()) || versionId
+  // 旧数据可能把加载器目录名记成核心版本，统一解析成真实核心
+  return coreVersionFromLoaderId(raw) || raw
 }
 
 function addFolder(

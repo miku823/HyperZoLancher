@@ -112,6 +112,13 @@ export function Mods() {
     load()
   }, [load])
 
+  // 拖入 .jar 安装完成后自动刷新列表（与主页拖拽导入逻辑一致）
+  useEffect(() => {
+    const refresh = () => void load()
+    window.addEventListener('launcher:modsChanged', refresh)
+    return () => window.removeEventListener('launcher:modsChanged', refresh)
+  }, [load])
+
   const policyMap = useMemo(() => {
     const map: Record<string, ModUpdatePolicy> = {}
     for (const policy of policies) map[policy.key] = policy

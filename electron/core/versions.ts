@@ -195,6 +195,24 @@ function findGameArgument(json: RawVersionJson, name: string): string {
   return ''
 }
 
+/**
+ * 从加载器版本目录名中解析真实游戏核心版本：
+ * 1.20.1-forge-47.3.22 / 1.20.1-forge47.3.22 / 1.20.1-neoforge-47.1.106 → 1.20.1；
+ * fabric-loader-0.15.11-1.20.1 → 1.20.1。
+ */
+export function coreVersionFromLoaderId(id: string): string {
+  const value = (id || '').trim()
+  if (!value) return ''
+  const head = value.match(/^(\d+\.\d+(?:\.\d+)?)[-_ ]?(?:forge|neoforge|fabric|quilt)/i)
+  if (head) return head[1]
+  // Fabric / Quilt 把核心版本放在末尾，NeoForge 的 20.4.237 不是核心版本，不能按末尾解析
+  if (/fabric|quilt/i.test(value)) {
+    const tail = value.match(/[-_](\d+\.\d+(?:\.\d+)?)$/)
+    if (tail) return tail[1]
+  }
+  return ''
+}
+
 /** 从版本 jar 内嵌的 version.json 读取名称，这是识别自定义命名版本的重要依据 */
 function readJarVersionName(versionDir: string, id: string): string {
   const jarPath = path.join(versionDir, `${id}.jar`)
@@ -234,7 +252,8 @@ function detectCoreVersion(
   const recorded = [merged.hyperzoCore, json.hyperzoCore, merged.clientVersion, json.clientVersion]
     .map((v) => (typeof v === 'string' ? v.trim() : ''))
     .find(Boolean)
-  if (recorded) return recorded
+  // 旧实例可能把加载器目录名记成核心版本（如 1.20.1-forge47.3.22），解析出真实核心
+  if (recorded) return coreVersionFromLoaderId(recorded) || recorded
   if (isStandardVersionId(id)) return id
   if (merged.type === 'pending') return 'pending'
 
@@ -248,9 +267,16 @@ function detectCoreVersion(
   const fmlVersion = findGameArgument(merged, '--fml.mcVersion')
   if (fmlVersion) return fmlVersion
 
+  // 目录名自带核心版本：1.20.1-forge47.3.22 / 1.20.1-neoforge-47.1.106 等
+  const loaderIdCore = coreVersionFromLoaderId(id)
+  if (loaderIdCore) return loaderIdCore
+
   // 继承版本；LiteLoader 等格式优先使用 jar 字段
   const inherit = String(json.inheritsFrom || merged.inheritsFrom || '').trim()
-  if (inherit) return String(merged.jar || json.jar || inherit).trim()
+  if (inherit) {
+    const inherited = String(merged.jar || json.jar || inherit).trim()
+    return coreVersionFromLoaderId(inherited) || inherited
+  }
 
   // 旧版客户端下载地址中直接包含版本号
   const downloadMatch = JSON.stringify(merged.downloads || {}).match(
@@ -259,11 +285,11 @@ function detectCoreVersion(
   if (downloadMatch?.[1]) return downloadMatch[1]
 
   // 从 Forge / OptiFine / Fabric / Quilt 的依赖坐标中识别核心版本
+  // 坐标里的版本必须带核心前缀（1.20.1-47.3.22），避免把 47.3.22 当成核心版本
   const librariesText = JSON.stringify(merged.libraries || [])
   const libraryPatterns = [
-    /net\.minecraftforge:forge:([0-9]{1,2}\.[0-9+.]+)/i,
-    /net\.minecraftforge:fmlloader:([0-9]{1,2}\.[0-9+.]+)/i,
-    /optifine:OptiFine:([0-9]{1,2}\.[0-9+.]+)/i,
+    /net\.minecraftforge:(?:forge|fmlloader):(1\.\d+(?:\.\d+)?)(?=[-_])/i,
+    /optifine:OptiFine:(1\.\d+(?:\.\d+)?)(?=[-_])/i,
     /(?:fabricmc|quiltmc):intermediary:([^\\"/:]+)/i,
   ]
   for (const pattern of libraryPatterns) {

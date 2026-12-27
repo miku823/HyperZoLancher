@@ -20,7 +20,6 @@ export default function App() {
   const init = useStore((s) => s.init)
   const [bgUrl, setBgUrl] = useState('')
   const [dragging, setDragging] = useState(false)
-  const [importingMod, setImportingMod] = useState(false)
 
   // 拖入整合包：松开后自动识别文件并安装
   useEffect(() => {
@@ -48,13 +47,12 @@ export default function App() {
         state.toast('无法读取拖入文件的路径，请重新拖入', 'error')
         return
       }
-      // 拖入 .jar：直接安装到当前实例的 mods 目录
+      // 拖入 .jar：直接安装到当前实例的 mods 目录（与主页一致，不出现遮挡浮层）
       if (/\.jar$/i.test(filePath)) {
         if (!state.config.selectedVersion) {
           state.toast('请先在版本管理中选择一个游戏版本，再安装模组', 'error')
           return
         }
-        setImportingMod(true)
         try {
           const versionId = state.config.selectedVersion
           let res = await window.api.mods.importFile(
@@ -76,10 +74,10 @@ export default function App() {
             )
           }
           state.toast(res.message, res.ok ? 'success' : 'error')
+          // 通知模组页刷新列表，拖入后立即可见
+          if (res.ok) window.dispatchEvent(new Event('launcher:modsChanged'))
         } catch (err) {
           state.toast(`安装模组失败：${(err as Error).message}`, 'error')
-        } finally {
-          setImportingMod(false)
         }
         return
       }
@@ -242,21 +240,12 @@ export default function App() {
           {page === 'logs' && <Logs />}
         </main>
       </div>
-      {dragging && !importingMod && (
+      {dragging && (
         <div className="drop-overlay">
           <div className="drop-box">
             <Icon name="cube" size={30} />
             <div className="drop-title">松开以导入整合包或安装模组</div>
             <div className="drop-desc">支持 .jar 模组与 .mrpack / .zip 整合包，会自动识别并安装</div>
-          </div>
-        </div>
-      )}
-      {importingMod && (
-        <div className="drop-overlay busy">
-          <div className="drop-box">
-            <Icon name="refresh" size={26} className="spin" />
-            <div className="drop-title">正在安装模组…</div>
-            <div className="drop-desc">可在左下角的下载任务中心查看进度</div>
           </div>
         </div>
       )}

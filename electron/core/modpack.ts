@@ -4,7 +4,7 @@ import AdmZip from 'adm-zip'
 import { ensureDir, resolveGameDir, versionsDir } from './paths'
 import { downloadFile, installFabric, installVersion, type Source } from './download'
 import { installForge, installNeoForge } from './loaders'
-import { resolveVersionJson } from './versions'
+import { resolveVersionJson, scanVersions, coreVersionFromLoaderId, isStandardVersionId } from './versions'
 import { detectJava, pickJava, requiredJavaMajor } from './java'
 import { cfFileInfo, cfDownloadHeaders } from './curseforge'
 import { log } from './log'
@@ -73,6 +73,7 @@ function createVersionEntry(
   inheritsFrom: string,
   displayName: string,
   extra: Record<string, unknown>,
+  coreVersion?: string,
 ): string {
   const dir = ensureDir(path.join(versionsDir(gameDir), id))
   const now = new Date().toISOString()
@@ -90,8 +91,16 @@ function createVersionEntry(
   if (resolved) {
     const merged: Record<string, unknown> = { ...(resolved.json as unknown as Record<string, unknown>) }
     delete merged.inheritsFrom
-    json = { ...merged, id, hyperzoCore: inheritsFrom, type: 'custom', _modpack: displayName }
+    json = { ...merged, id, type: 'custom', _modpack: displayName }
   }
+  // 记录真实核心版本：核心与加载器已合并进实例目录，不能把加载器目录名当成核心版本
+  const core =
+    (coreVersion || '').trim() ||
+    String((resolved?.json as Record<string, unknown> | undefined)?.hyperzoCore || '').trim() ||
+    (isStandardVersionId(inheritsFrom) ? inheritsFrom : '') ||
+    coreVersionFromLoaderId(inheritsFrom) ||
+    inheritsFrom
+  if (core) json.hyperzoCore = core
   fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify(json, null, 2), 'utf-8')
   const jarPath = path.join(dir, `${id}.jar`)
   const baseJar = path.join(baseDir, `${inheritsFrom}.jar`)
@@ -107,6 +116,36 @@ function createVersionEntry(
     'utf-8',
   )
   return dir
+}
+
+/** 整合包导入后只保留实例目录：安装过程新增的原版核心与加载器目录都已合并进实例 */
+function cleanupImportedVersions(gameDir: string, keepId: string, before: Set<string>): void {
+  const instanceDir = path.join(versionsDir(gameDir), keepId)
+  // 仅当实例目录自带完整核心（合并后的 JSON + 客户端 jar）时才清理，避免留下无法启动的实例
+  let selfContained = false
+  try {
+    const json = JSON.parse(fs.readFileSync(path.join(instanceDir, `${keepId}.json`), 'utf-8')) as {
+      inheritsFrom?: string
+      mainClass?: string
+    }
+    selfContained =
+      !json?.inheritsFrom && !!json?.mainClass && fs.existsSync(path.join(instanceDir, `${keepId}.jar`))
+  } catch {
+    selfContained = false
+  }
+  if (!selfContained) {
+    log('warn', `实例 ${keepId} 尚未自带完整核心，保留安装过程生成的版本目录`)
+    return
+  }
+  for (const v of scanVersions(gameDir)) {
+    if (v.id === keepId || before.has(v.id)) continue
+    try {
+      fs.rmSync(path.join(versionsDir(gameDir), v.id), { recursive: true, force: true })
+      log('info', `整合包导入完成，已清理中间版本目录 ${v.id}`)
+    } catch (err) {
+      log('warn', `清理中间版本目录失败：${v.id} (${(err as Error).message})`)
+    }
+  }
 }
 
 /** 把整合包自带的 mods 文件清单写入 modpack.json，升级时用于区分用户自行安装的模组 */
@@ -294,6 +333,9 @@ async function importCurseForgeZip(
     return { ok: false, message: '暂不支持 Quilt 整合包，请使用 Fabric / Forge / NeoForge 整合包' }
   }
 
+  // 记录导入前的版本目录，稍后清理安装过程新增的中间版本
+  const beforeVersions = new Set(scanVersions(gameDir).map((v) => v.id))
+
   // ---- 1. 安装原版与加载器 ----
   let baseVersion = mcVersion
   try {
@@ -348,11 +390,16 @@ async function importCurseForgeZip(
 
   // ---- 2. 创建独立版本目录 ----
   const id = uniqueVersionId(gameDir, displayName)
-  const versionDir = createVersionEntry(gameDir, id, baseVersion, displayName, {
-    source: 'curseforge',
+  const versionDir = createVersionEntry(
+    gameDir,
+    id,
+    baseVersion,
+    displayName,
+    { source: 'curseforge', mcVersion, loader: loader.type },
     mcVersion,
-    loader: loader.type,
-  })
+  )
+  // 核心与加载器已合并进实例目录：清理安装过程新增的版本，避免列表出现三个核心
+  cleanupImportedVersions(gameDir, id, beforeVersions)
 
   // ---- 3. 通过 CurseForge API 下载 manifest 中列出的文件 ----
   const files = manifest.files || []
@@ -437,6 +484,9 @@ async function importMrpack(
   const displayName = sanitizeName(index.name || path.basename(opts.filePath, path.extname(opts.filePath)))
   opts.onProgress({ stage: 'modpack', message: `准备导入整合包「${displayName}」…`, current: 0, total: 0 })
 
+  // 记录导入前的版本目录，稍后清理安装过程新增的中间版本
+  const beforeVersions = new Set(scanVersions(gameDir).map((v) => v.id))
+
   // ---- 1. 安装原版与加载器 ----
   let baseVersion = mcVersion
   try {
@@ -493,11 +543,20 @@ async function importMrpack(
 
   // ---- 2. 创建整合包版本（继承加载器版本，自动隔离） ----
   const id = uniqueVersionId(gameDir, displayName)
-  const versionDir = createVersionEntry(gameDir, id, baseVersion, displayName, {
-    source: 'modrinth',
+  const versionDir = createVersionEntry(
+    gameDir,
+    id,
+    baseVersion,
+    displayName,
+    {
+      source: 'modrinth',
+      mcVersion,
+      loader: deps.neoforge ? 'neoforge' : deps.forge ? 'forge' : deps['fabric-loader'] ? 'fabric' : 'vanilla',
+    },
     mcVersion,
-    loader: deps.neoforge ? 'neoforge' : deps.forge ? 'forge' : deps['fabric-loader'] ? 'fabric' : 'vanilla',
-  })
+  )
+  // 核心与加载器已合并进实例目录：清理安装过程新增的版本，避免列表出现三个核心
+  cleanupImportedVersions(gameDir, id, beforeVersions)
 
   // ---- 3. 下载整合包文件 ----
   const failures = await downloadPool(versionDir, index.files || [], opts.onProgress, opts.signal)
